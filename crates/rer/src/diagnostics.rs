@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::bpv7::{BundleParseStatus, CreationTimestamp, PrimaryBlock};
 use crate::config::{ByteOrder, InspectionConfig, OperationalMode, SequenceConfig, TransportType};
 use crate::ltp::{LtpParseStatus, LtpSegmentHeader, SegmentType};
+use crate::quic::{QuicHeaderForm, QuicMetadata, QuicPacketType, QuicParseStatus};
 use crate::srt::{
     PacketPosition, SrtControlHeader, SrtControlType, SrtDataHeader, SrtHeader, SrtPacketKind,
     SrtParseStatus,
@@ -76,6 +77,9 @@ pub enum DiagnosticStage {
     /// DNP3 passive inspection event (SPEC §5, §8, §14).
     #[serde(rename = "dnp3_inspection")]
     Dnp3Inspection,
+    /// QUIC passive inspection event (SPEC §8, §14).
+    #[serde(rename = "quic_inspection")]
+    QuicInspection,
 }
 
 pub type Stage = DiagnosticStage;
@@ -100,6 +104,7 @@ impl fmt::Display for DiagnosticStage {
             Self::RtpInspection => write!(f, "rtp_inspection"),
             Self::ModbusInspection => write!(f, "modbus_inspection"),
             Self::Dnp3Inspection => write!(f, "dnp3_inspection"),
+            Self::QuicInspection => write!(f, "quic_inspection"),
         }
     }
 }
@@ -126,6 +131,7 @@ impl FromStr for DiagnosticStage {
             "rtp_inspection" | "rtp" => Ok(Self::RtpInspection),
             "modbus_inspection" | "modbus" => Ok(Self::ModbusInspection),
             "dnp3_inspection" | "dnp3" => Ok(Self::Dnp3Inspection),
+            "quic_inspection" | "quic" => Ok(Self::QuicInspection),
             other => Err(format!("Unknown diagnostic stage: '{other}'")),
         }
     }
@@ -2454,6 +2460,160 @@ impl From<Dnp3Inspection> for DiagnosticEvent {
     }
 }
 
+const fn default_quic_inspection_stage() -> DiagnosticStage {
+    DiagnosticStage::QuicInspection
+}
+
+/// Redacted Connection ID placeholder string.
+pub const QUIC_REDACTED_CID: &str = "[REDACTED]";
+
+fn redact_quic_metadata(meta: &mut QuicMetadata) {
+    if meta.destination_cid.is_some() {
+        meta.destination_cid = Some(QUIC_REDACTED_CID.to_string());
+    }
+    if meta.source_cid.is_some() {
+        meta.source_cid = Some(QUIC_REDACTED_CID.to_string());
+    }
+}
+
+/// Diagnostic event representing a QUIC passive inspection event (SPEC §8, §14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicInspection {
+    /// Monotonic timestamp in nanoseconds when this event was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monotonic_timestamp: Option<u64>,
+
+    /// Wall-clock timestamp in nanoseconds since UNIX epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_clock_timestamp: Option<u64>,
+
+    /// Forwarding stream identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+
+    /// Diagnostic stage or event category (defaults to `quic_inspection`).
+    #[serde(default = "default_quic_inspection_stage")]
+    pub stage: DiagnosticStage,
+
+    /// QUIC header form (Long or Short).
+    pub header_form: QuicHeaderForm,
+
+    /// QUIC packet type.
+    pub packet_type: QuicPacketType,
+
+    /// 32-bit QUIC version (present on Long Header packets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+
+    /// Destination Connection ID formatted as lowercase hexadecimal (or redacted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_cid: Option<String>,
+
+    /// Source Connection ID formatted as lowercase hexadecimal (or redacted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_cid: Option<String>,
+
+    /// Short Header Spin Bit (bit 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spin_bit: Option<bool>,
+
+    /// Short Header Key Phase bit (bit 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_phase: Option<bool>,
+
+    /// Initial packet Token Length (varint), if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_len: Option<usize>,
+
+    /// Supported 32-bit versions from Version Negotiation packets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_versions: Vec<u32>,
+
+    /// QUIC header parse evaluation status.
+    pub parse_status: QuicParseStatus,
+
+    /// Structured QUIC metadata.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "metadata",
+        alias = "quic"
+    )]
+    pub quic_metadata: Option<QuicMetadata>,
+}
+
+pub type QuicInspectionEvent = QuicInspection;
+
+impl QuicInspection {
+    /// Creates a `QuicInspection` from parsed [`QuicMetadata`].
+    #[must_use]
+    pub fn from_metadata(metadata: QuicMetadata) -> Self {
+        Self {
+            monotonic_timestamp: None,
+            wall_clock_timestamp: None,
+            stream_id: None,
+            stage: DiagnosticStage::QuicInspection,
+            header_form: metadata.header_form,
+            packet_type: metadata.packet_type,
+            version: metadata.version,
+            destination_cid: metadata.destination_cid.clone(),
+            source_cid: metadata.source_cid.clone(),
+            spin_bit: metadata.spin_bit,
+            key_phase: metadata.key_phase,
+            token_len: metadata.token_len,
+            supported_versions: metadata.supported_versions.clone(),
+            parse_status: QuicParseStatus::Valid,
+            quic_metadata: Some(metadata),
+        }
+    }
+
+    /// Redacts Connection ID strings in this inspection event.
+    pub fn redact_connection_ids(&mut self) {
+        if self.destination_cid.is_some() {
+            self.destination_cid = Some(QUIC_REDACTED_CID.to_string());
+        }
+        if self.source_cid.is_some() {
+            self.source_cid = Some(QUIC_REDACTED_CID.to_string());
+        }
+        if let Some(ref mut meta) = self.quic_metadata {
+            redact_quic_metadata(meta);
+        }
+    }
+
+    /// Returns a copy of this inspection event with Connection IDs redacted.
+    #[must_use]
+    pub fn with_redacted_connection_ids(mut self) -> Self {
+        self.redact_connection_ids();
+        self
+    }
+}
+
+impl From<QuicInspection> for DiagnosticEvent {
+    fn from(insp: QuicInspection) -> Self {
+        let mono = insp.monotonic_timestamp.unwrap_or(0);
+        let wall = insp.wall_clock_timestamp.unwrap_or(0);
+        let stream = insp.stream_id.clone().unwrap_or_else(|| "quic".to_string());
+        let mut event = DiagnosticEvent::new(
+            mono,
+            wall,
+            stream,
+            DiagnosticStage::QuicInspection,
+            TransportType::Udp,
+            0,
+        );
+        event.quic_packet_type = Some(insp.packet_type);
+        event.quic_version = insp.version;
+        event.quic_dcid = insp.destination_cid.clone();
+        event.quic_scid = insp.source_cid.clone();
+        event.quic_spin_bit = insp.spin_bit;
+        event.quic_key_phase = insp.key_phase;
+        event.quic_parse_status = Some(insp.parse_status);
+        event.quic_metadata = insp.quic_metadata.clone();
+        event.quic_inspection = Some(insp);
+        event
+    }
+}
+
 /// Structured diagnostic event (SPEC §8, §10).
 ///
 /// Contains packet inspection metadata and lifecycle status without retaining payload bytes.
@@ -2920,6 +3080,42 @@ pub struct DiagnosticEvent {
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "dnp3")]
     pub dnp3_inspection: Option<Dnp3Inspection>,
 
+    /// QUIC packet type (SPEC §8, §14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_packet_type: Option<QuicPacketType>,
+
+    /// 32-bit QUIC version (SPEC §8, §14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_version: Option<u32>,
+
+    /// QUIC Destination Connection ID formatted as lowercase hexadecimal (or redacted) (SPEC §8, §14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_dcid: Option<String>,
+
+    /// QUIC Source Connection ID formatted as lowercase hexadecimal (or redacted) (SPEC §8, §14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_scid: Option<String>,
+
+    /// QUIC Short Header Spin Bit (SPEC §8, §14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_spin_bit: Option<bool>,
+
+    /// QUIC Short Header Key Phase bit (SPEC §8, §14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_key_phase: Option<bool>,
+
+    /// QUIC header parse evaluation status (SPEC §8, §14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_parse_status: Option<QuicParseStatus>,
+
+    /// Structured QUIC metadata (SPEC §8, §14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_metadata: Option<QuicMetadata>,
+
+    /// QUIC inspection event metadata (SPEC §8, §14).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "quic")]
+    pub quic_inspection: Option<QuicInspection>,
+
     /// Optional IP multicast group address when stream uses multicast.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multicast_group: Option<String>,
@@ -3041,6 +3237,15 @@ impl DiagnosticEvent {
             dnp3_crc_valid: None,
             dnp3_metadata: None,
             dnp3_inspection: None,
+            quic_packet_type: None,
+            quic_version: None,
+            quic_dcid: None,
+            quic_scid: None,
+            quic_spin_bit: None,
+            quic_key_phase: None,
+            quic_parse_status: None,
+            quic_metadata: None,
+            quic_inspection: None,
             multicast_group: None,
             multicast_interface: None,
         }
@@ -4190,6 +4395,137 @@ impl DiagnosticEvent {
         Dnp3Inspection::from_frame(frame).into()
     }
 
+    /// Sets structured QUIC metadata and populates top-level QUIC diagnostic fields.
+    #[must_use]
+    pub fn with_quic_metadata(mut self, metadata: QuicMetadata) -> Self {
+        self.quic_packet_type = Some(metadata.packet_type);
+        self.quic_version = metadata.version;
+        self.quic_dcid = metadata.destination_cid.clone();
+        self.quic_scid = metadata.source_cid.clone();
+        self.quic_spin_bit = metadata.spin_bit;
+        self.quic_key_phase = metadata.key_phase;
+        self.quic_parse_status = Some(QuicParseStatus::Valid);
+        self.quic_metadata = Some(metadata);
+        self
+    }
+
+    /// Sets the QUIC packet type and updates structured `quic_metadata`.
+    #[must_use]
+    pub fn with_quic_packet_type(mut self, packet_type: QuicPacketType) -> Self {
+        self.quic_packet_type = Some(packet_type);
+        let header_form = match packet_type {
+            QuicPacketType::Short => QuicHeaderForm::Short,
+            _ => QuicHeaderForm::Long,
+        };
+        let meta = self.quic_metadata.get_or_insert(QuicMetadata {
+            header_form,
+            packet_type,
+            version: self.quic_version,
+            destination_cid: self.quic_dcid.clone(),
+            source_cid: self.quic_scid.clone(),
+            spin_bit: self.quic_spin_bit,
+            key_phase: self.quic_key_phase,
+            token_len: None,
+            supported_versions: Vec::new(),
+            header_len: 0,
+        });
+        meta.header_form = header_form;
+        meta.packet_type = packet_type;
+        self
+    }
+
+    /// Sets the QUIC version and updates structured `quic_metadata`.
+    #[must_use]
+    pub fn with_quic_version(mut self, version: u32) -> Self {
+        self.quic_version = Some(version);
+        if let Some(ref mut meta) = self.quic_metadata {
+            meta.version = Some(version);
+        }
+        self
+    }
+
+    /// Sets the QUIC Destination Connection ID and updates structured `quic_metadata`.
+    #[must_use]
+    pub fn with_quic_dcid(mut self, dcid: impl Into<String>) -> Self {
+        let dcid = dcid.into();
+        self.quic_dcid = Some(dcid.clone());
+        if let Some(ref mut meta) = self.quic_metadata {
+            meta.destination_cid = Some(dcid);
+        }
+        self
+    }
+
+    /// Sets the QUIC Source Connection ID and updates structured `quic_metadata`.
+    #[must_use]
+    pub fn with_quic_scid(mut self, scid: impl Into<String>) -> Self {
+        let scid = scid.into();
+        self.quic_scid = Some(scid.clone());
+        if let Some(ref mut meta) = self.quic_metadata {
+            meta.source_cid = Some(scid);
+        }
+        self
+    }
+
+    /// Sets the QUIC Short Header Spin Bit and updates structured `quic_metadata`.
+    #[must_use]
+    pub fn with_quic_spin_bit(mut self, spin_bit: bool) -> Self {
+        self.quic_spin_bit = Some(spin_bit);
+        if let Some(ref mut meta) = self.quic_metadata {
+            meta.spin_bit = Some(spin_bit);
+        }
+        self
+    }
+
+    /// Sets the QUIC parse evaluation status.
+    #[must_use]
+    pub fn with_quic_parse_status(mut self, status: QuicParseStatus) -> Self {
+        self.quic_parse_status = Some(status);
+        self
+    }
+
+    /// Populates QUIC inspection metadata on this diagnostic event.
+    #[must_use]
+    pub fn with_quic_inspection(mut self, inspection: QuicInspection) -> Self {
+        self.quic_packet_type = Some(inspection.packet_type);
+        self.quic_version = inspection.version;
+        self.quic_dcid = inspection.destination_cid.clone();
+        self.quic_scid = inspection.source_cid.clone();
+        self.quic_spin_bit = inspection.spin_bit;
+        self.quic_key_phase = inspection.key_phase;
+        self.quic_parse_status = Some(inspection.parse_status);
+        if self.stage == DiagnosticStage::Received || self.stage == DiagnosticStage::Accepted {
+            self.stage = DiagnosticStage::QuicInspection;
+        }
+        self.quic_metadata = inspection.quic_metadata.clone();
+        self.quic_inspection = Some(inspection);
+        self
+    }
+
+    /// Redacts QUIC Connection ID strings in this diagnostic event.
+    pub fn redact_connection_ids(&mut self) {
+        if self.quic_dcid.is_some() {
+            self.quic_dcid = Some(QUIC_REDACTED_CID.to_string());
+        }
+        if self.quic_scid.is_some() {
+            self.quic_scid = Some(QUIC_REDACTED_CID.to_string());
+        }
+        if let Some(ref mut meta) = self.quic_metadata {
+            redact_quic_metadata(meta);
+        }
+        if let Some(ref mut insp) = self.quic_inspection {
+            insp.redact_connection_ids();
+        }
+    }
+
+    /// Redacts QUIC Connection ID strings when `redact` is true.
+    #[must_use]
+    pub fn with_redact_connection_ids(mut self, redact: bool) -> Self {
+        if redact {
+            self.redact_connection_ids();
+        }
+        self
+    }
+
     /// Records local transmission of an inspected packet (including MQTT).
     ///
     /// In accordance with SPEC §8, sets stage to [`DiagnosticStage::SendSucceeded`] representing
@@ -5000,6 +5336,18 @@ impl DiagnosticBuffer {
 
     /// Emits a [`Dnp3Inspection`] event into the diagnostic buffer.
     pub fn emit_dnp3_inspection(&self, inspection: Dnp3Inspection) -> bool {
+        self.emit(inspection)
+    }
+
+    /// Emits a [`QuicInspection`] event into the diagnostic buffer, optionally redacting Connection IDs.
+    pub fn emit_quic_inspection(
+        &self,
+        mut inspection: QuicInspection,
+        redact_connection_ids: bool,
+    ) -> bool {
+        if redact_connection_ids {
+            inspection.redact_connection_ids();
+        }
         self.emit(inspection)
     }
 
@@ -6703,5 +7051,88 @@ mod tests {
         assert!(!zero_buf.emit(ev_zero));
         assert_eq!(zero_buf.len(), 0);
         assert_eq!(zero_buf.dropped_count(), 1);
+    }
+
+    #[test]
+    fn test_serializing_diagnostic_event_with_quic_metadata() {
+        let metadata = QuicMetadata {
+            header_form: QuicHeaderForm::Long,
+            packet_type: QuicPacketType::Initial,
+            version: Some(1),
+            destination_cid: Some("0102030405060708".to_string()),
+            source_cid: Some("aabbccdd".to_string()),
+            spin_bit: None,
+            key_phase: None,
+            token_len: Some(0),
+            supported_versions: Vec::new(),
+            header_len: 19,
+        };
+
+        let event = DiagnosticEvent::new(
+            2_000_000,
+            1_700_000_001,
+            "quic-stream",
+            DiagnosticStage::QuicInspection,
+            TransportType::Udp,
+            1200,
+        )
+        .with_quic_metadata(metadata);
+
+        let json = serde_json::to_string(&event).expect("must serialize DiagnosticEvent to JSON");
+        let val: serde_json::Value = serde_json::from_str(&json).expect("must parse JSON");
+
+        assert_eq!(val["quic_packet_type"], "initial");
+        assert_eq!(val["quic_version"], 1);
+        assert_eq!(val["quic_dcid"], "0102030405060708");
+        assert_eq!(val["quic_scid"], "aabbccdd");
+        assert_eq!(val["quic_parse_status"], "valid");
+
+        let meta = &val["quic_metadata"];
+        assert!(
+            meta.is_object(),
+            "quic_metadata field must be present as a JSON object"
+        );
+        assert_eq!(meta["header_form"], "long");
+        assert_eq!(meta["packet_type"], "initial");
+        assert_eq!(meta["version"], 1);
+        assert_eq!(meta["destination_cid"], "0102030405060708");
+        assert_eq!(meta["source_cid"], "aabbccdd");
+    }
+
+    #[test]
+    fn test_serializing_diagnostic_event_redacts_connection_ids() {
+        let metadata = QuicMetadata {
+            header_form: QuicHeaderForm::Long,
+            packet_type: QuicPacketType::Initial,
+            version: Some(1),
+            destination_cid: Some("0102030405060708".to_string()),
+            source_cid: Some("aabbccdd".to_string()),
+            spin_bit: None,
+            key_phase: None,
+            token_len: None,
+            supported_versions: Vec::new(),
+            header_len: 19,
+        };
+
+        let insp = QuicInspection::from_metadata(metadata);
+        let event = DiagnosticEvent::from(insp).with_redact_connection_ids(true);
+
+        let json = serde_json::to_string(&event).expect("must serialize redacted DiagnosticEvent");
+        assert!(
+            !json.contains("0102030405060708"),
+            "DCID must be redacted from serialized JSON"
+        );
+        assert!(
+            !json.contains("aabbccdd"),
+            "SCID must be redacted from serialized JSON"
+        );
+
+        let val: serde_json::Value = serde_json::from_str(&json).expect("must parse JSON");
+        assert_eq!(val["quic_dcid"], QUIC_REDACTED_CID);
+        assert_eq!(val["quic_scid"], QUIC_REDACTED_CID);
+        assert_eq!(val["quic_metadata"]["destination_cid"], QUIC_REDACTED_CID);
+        assert_eq!(val["quic_metadata"]["source_cid"], QUIC_REDACTED_CID);
+        assert_eq!(val["quic_inspection"]["destination_cid"], QUIC_REDACTED_CID);
+        assert_eq!(val["quic_inspection"]["source_cid"], QUIC_REDACTED_CID);
     }
 }

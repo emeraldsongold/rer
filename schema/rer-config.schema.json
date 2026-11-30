@@ -906,6 +906,69 @@
         "test"
       ]
     },
+    "QuicConfig": {
+      "description": "Configuration for QUIC packet inspection, filtering, and Connection ID redaction (SPEC §8, §14).",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable QUIC packet inspection. Defaults to true when `quic` is configured.",
+          "default": true,
+          "type": "boolean"
+        },
+        "filter_connection_ids": {
+          "description": "Optional allowlist of Connection IDs (as hexadecimal strings) to forward.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "filter_packet_types": {
+          "description": "Optional allowlist of packet types (\"initial\", \"0rtt\", \"handshake\", \"retry\", \"version_negotiation\", \"short\").",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "filter_versions": {
+          "description": "Optional allowlist of 32-bit QUIC versions to forward (e.g. `[1]`).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          }
+        },
+        "fixed_short_dcid_len": {
+          "description": "Optional fixed length in bytes of Destination Connection IDs in Short Header (1-RTT) packets (0..=20).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "passthrough_on_error": {
+          "description": "Forward datagrams unmodified when QUIC parsing encounters malformed headers. Defaults to false.",
+          "default": false,
+          "type": "boolean"
+        },
+        "redact_connection_ids": {
+          "description": "Redact Connection ID strings in emitted diagnostic events. Defaults to false.",
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "RtpConfig": {
       "description": "Configuration for RTP packet inspection, validation, and sequence tracking (SPEC §5, §8, §14).",
       "type": "object",
@@ -1177,6 +1240,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/MulticastConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quic": {
+          "description": "Optional QUIC packet inspection, filtering, and redaction configuration (SPEC §8, §14). Off by default.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/QuicConfig"
             },
             {
               "type": "null"
