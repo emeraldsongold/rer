@@ -341,6 +341,14 @@ pub struct StreamConfig {
     )]
     pub dnp3: Option<Dnp3Config>,
 
+    /// Optional QUIC packet inspection, filtering, and redaction configuration (SPEC §8, §14). Off by default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_quic_config"
+    )]
+    pub quic: Option<QuicConfig>,
+
     /// Optional framing mode for TCP streams ("length_prefix", "ccsds", "mavlink", "mqtt", "kiss", "modbus_tcp", or "dnp3"). Defaults to length_prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framing: Option<FramingMode>,
@@ -795,6 +803,103 @@ where
     }
 
     deserializer.deserialize_any(Dnp3ConfigVisitor)
+}
+
+/// Configuration for QUIC packet inspection, filtering, and Connection ID redaction (SPEC §8, §14).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QuicConfig {
+    /// Enable QUIC packet inspection. Defaults to true when `quic` is configured.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Optional fixed length in bytes of Destination Connection IDs in Short Header (1-RTT) packets (0..=20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_short_dcid_len: Option<usize>,
+
+    /// Optional allowlist of Connection IDs (as hexadecimal strings) to forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_connection_ids: Option<Vec<String>>,
+
+    /// Optional allowlist of 32-bit QUIC versions to forward (e.g. `[1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_versions: Option<Vec<u32>>,
+
+    /// Optional allowlist of packet types ("initial", "0rtt", "handshake", "retry", "version_negotiation", "short").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_packet_types: Option<Vec<String>>,
+
+    /// Redact Connection ID strings in emitted diagnostic events. Defaults to false.
+    #[serde(default)]
+    pub redact_connection_ids: bool,
+
+    /// Forward datagrams unmodified when QUIC parsing encounters malformed headers. Defaults to false.
+    #[serde(default, alias = "passthrough")]
+    pub passthrough_on_error: bool,
+}
+
+impl Default for QuicConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fixed_short_dcid_len: None,
+            filter_connection_ids: None,
+            filter_versions: None,
+            filter_packet_types: None,
+            redact_connection_ids: false,
+            passthrough_on_error: false,
+        }
+    }
+}
+
+fn deserialize_optional_quic_config<'de, D>(deserializer: D) -> Result<Option<QuicConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct QuicConfigVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for QuicConfigVisitor {
+        type Value = Option<QuicConfig>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a boolean, null, or a QUIC configuration mapping")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(QuicConfig::default()))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(QuicConfig::default()))
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(QuicConfig {
+                enabled: v,
+                ..QuicConfig::default()
+            }))
+        }
+
+        fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let config =
+                QuicConfig::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            Ok(Some(config))
+        }
+    }
+
+    deserializer.deserialize_any(QuicConfigVisitor)
 }
 
 /// Configuration for MAVLink packet inspection, validation, and sequence tracking (SPEC §14, §8).
@@ -2051,6 +2156,97 @@ impl Config {
                             path: format!("{}.dnp3.max_frame_size", stream_prefix),
                             reason: "max_frame_size must be greater than 0".to_string(),
                         });
+                    }
+                }
+
+                // Validate QUIC configuration
+                if let Some(ref quic) = stream.quic {
+                    if stream.source.transport != TransportType::Udp {
+                        errors.push(ValidationError {
+                            path: format!("{}.quic", stream_prefix),
+                            reason: "QUIC inspection requires UDP transport on stream source"
+                                .to_string(),
+                        });
+                    }
+
+                    if let Some(len) = quic.fixed_short_dcid_len {
+                        if len > crate::quic::QUIC_MAX_CID_LEN {
+                            errors.push(ValidationError {
+                                path: format!("{}.quic.fixed_short_dcid_len", stream_prefix),
+                                reason: format!(
+                                    "invalid fixed_short_dcid_len {len}: exceeds maximum {} bytes",
+                                    crate::quic::QUIC_MAX_CID_LEN
+                                ),
+                            });
+                        }
+                    }
+
+                    if let Some(ref cids) = quic.filter_connection_ids {
+                        for (c_idx, cid) in cids.iter().enumerate() {
+                            let hex = cid
+                                .strip_prefix("0x")
+                                .or_else(|| cid.strip_prefix("0X"))
+                                .unwrap_or(cid);
+                            if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                                errors.push(ValidationError {
+                                    path: format!(
+                                        "{}.quic.filter_connection_ids[{}]",
+                                        stream_prefix, c_idx
+                                    ),
+                                    reason: format!(
+                                        "invalid connection ID '{cid}': must be a valid hexadecimal string"
+                                    ),
+                                });
+                            } else if hex.len() % 2 != 0 {
+                                errors.push(ValidationError {
+                                    path: format!(
+                                        "{}.quic.filter_connection_ids[{}]",
+                                        stream_prefix, c_idx
+                                    ),
+                                    reason: format!(
+                                        "invalid connection ID '{cid}': hexadecimal string must have an even number of digits"
+                                    ),
+                                });
+                            } else if hex.len() > crate::quic::QUIC_MAX_CID_LEN * 2 {
+                                errors.push(ValidationError {
+                                    path: format!(
+                                        "{}.quic.filter_connection_ids[{}]",
+                                        stream_prefix, c_idx
+                                    ),
+                                    reason: format!(
+                                        "invalid connection ID '{cid}': exceeds maximum {} bytes ({} hex characters)",
+                                        crate::quic::QUIC_MAX_CID_LEN,
+                                        crate::quic::QUIC_MAX_CID_LEN * 2
+                                    ),
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(ref packet_types) = quic.filter_packet_types {
+                        for (p_idx, pt) in packet_types.iter().enumerate() {
+                            let normalized = pt.to_ascii_lowercase();
+                            if !matches!(
+                                normalized.as_str(),
+                                "initial"
+                                    | "0rtt"
+                                    | "zero_rtt"
+                                    | "handshake"
+                                    | "retry"
+                                    | "version_negotiation"
+                                    | "short"
+                            ) {
+                                errors.push(ValidationError {
+                                    path: format!(
+                                        "{}.quic.filter_packet_types[{}]",
+                                        stream_prefix, p_idx
+                                    ),
+                                    reason: format!(
+                                        "invalid QUIC packet type '{pt}': expected one of initial, 0rtt, zero_rtt, handshake, retry, version_negotiation, short"
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
 
@@ -3479,5 +3675,134 @@ instances:
             .find(|e| e.reason.contains("invalid function code"))
             .expect("expected validation error reporting invalid function code");
         assert!(err.path.contains("modbus"));
+    }
+
+    #[test]
+    fn test_quic_config_deserializes_with_defaults() {
+        let yaml = r#"
+version: "1"
+instances:
+  - id: "i1"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:4433"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:4434"
+        quic: {}
+"#;
+        let config = Config::from_yaml_str(yaml).expect("deserializes quic mapping");
+        let quic = config.instances[0].streams[0]
+            .quic
+            .as_ref()
+            .expect("quic config present");
+        assert_eq!(*quic, QuicConfig::default());
+        assert!(quic.enabled);
+        assert_eq!(quic.fixed_short_dcid_len, None);
+        assert_eq!(quic.filter_connection_ids, None);
+        assert_eq!(quic.filter_versions, None);
+        assert_eq!(quic.filter_packet_types, None);
+        assert!(!quic.redact_connection_ids);
+        assert!(!quic.passthrough_on_error);
+        assert!(config.validate().is_empty());
+
+        let yaml_bool = r#"
+version: "1"
+instances:
+  - id: "i1"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:4433"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:4434"
+        quic: true
+"#;
+        let config_bool = Config::from_yaml_str(yaml_bool).expect("deserializes bool quic");
+        assert_eq!(
+            config_bool.instances[0].streams[0].quic.as_ref(),
+            Some(&QuicConfig::default())
+        );
+    }
+
+    #[test]
+    fn test_quic_config_validation_rejects_short_dcid_len_gt_20() {
+        let yaml = r#"
+version: "1"
+instances:
+  - id: "i1"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:4433"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:4434"
+        quic:
+          fixed_short_dcid_len: 21
+"#;
+        let config = Config::from_yaml_str(yaml).expect("deserializes successfully");
+        let errors = config.validate();
+        let err = errors
+            .iter()
+            .find(|e| e.path.contains("fixed_short_dcid_len"))
+            .expect("expected validation error for fixed_short_dcid_len > 20");
+        assert!(err.reason.contains("20"));
+    }
+
+    #[test]
+    fn test_quic_config_validation_rejects_non_hex_connection_id() {
+        let yaml = r#"
+version: "1"
+instances:
+  - id: "i1"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:4433"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:4434"
+        quic:
+          filter_connection_ids: ["0102zz04"]
+"#;
+        let config = Config::from_yaml_str(yaml).expect("deserializes successfully");
+        let errors = config.validate();
+        let err = errors
+            .iter()
+            .find(|e| e.path.contains("filter_connection_ids"))
+            .expect("expected validation error for non-hex connection ID");
+        assert!(err.reason.contains("hexadecimal"));
+    }
+
+    #[test]
+    fn test_quic_config_validation_requires_udp_transport() {
+        let yaml = r#"
+version: "1"
+instances:
+  - id: "i1"
+    streams:
+      - id: "s1"
+        source:
+          transport: "tcp"
+          address: "127.0.0.1:4433"
+        destination:
+          transport: "tcp"
+          address: "127.0.0.1:4434"
+        quic: true
+"#;
+        let config = Config::from_yaml_str(yaml).expect("deserializes successfully");
+        let errors = config.validate();
+        let err = errors
+            .iter()
+            .find(|e| e.path.ends_with(".quic"))
+            .expect("expected validation error requiring UDP transport");
+        assert!(err.reason.contains("UDP"));
     }
 }
