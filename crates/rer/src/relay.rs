@@ -15,21 +15,28 @@ use crate::ax25::{parse_ax25_frame, Ax25Frame};
 use crate::bpv7::{evaluate_bundle_header, BundleParseStatus};
 use crate::ccsds::{parse_and_validate_ccsds_packet, CcsdsParseError, CcsdsSequenceTracker};
 use crate::config::{
-    Bpv7InspectionConfig, CcsdsConfig, Config, ConnectionMode, DropPolicy, EndpointConfig,
-    FramingMode, InstanceConfig, KissConfig, LtpInspectionConfig, MavlinkConfig, MqttConfig,
-    OperationalMode, RtpConfig, SrtInspectionConfig, StreamConfig, TransportType,
+    Bpv7InspectionConfig, CcsdsConfig, Config, ConnectionMode, Dnp3Config, DropPolicy,
+    EndpointConfig, FramingMode, InstanceConfig, KissConfig, LtpInspectionConfig, MavlinkConfig,
+    ModbusConfig, MqttConfig, OperationalMode, RtpConfig, SrtInspectionConfig, StreamConfig,
+    TransportType,
 };
 use crate::diagnostics::{
     kiss_command_name, Ax25Metadata, BundleInspection, DiagnosticBuffer, DiagnosticEvent,
-    DiagnosticStage, DiagnosticTestState, KissInspection, KissMetadata, LtpInspection,
-    MavlinkInspection, MavlinkMetadata, MqttInspection, MqttMetadata, RtpInspection, RtpMetadata,
-    SequenceState, SequenceTracker, SequenceTrackingEvent, SrtInspection,
+    DiagnosticStage, DiagnosticTestState, Dnp3Inspection, KissInspection, KissMetadata,
+    LtpInspection, MavlinkInspection, MavlinkMetadata, ModbusInspection, MqttInspection,
+    MqttMetadata, RtpInspection, RtpMetadata, SequenceState, SequenceTracker,
+    SequenceTrackingEvent, SrtInspection,
 };
+use crate::dnp3::{parse_dnp3_frame, Dnp3Metadata};
 use crate::framing;
 use crate::ltp::{evaluate_segment_header, LtpParseStatus, SegmentType};
 use crate::mavlink::{
     parse_mavlink_header, MavlinkHeader, MavlinkParseError, MavlinkParseStatus,
     MavlinkSequenceTracker,
+};
+use crate::modbus::{
+    MbapHeader, ModbusExceptionCode, ModbusParseError, MBAP_HEADER_LEN, MODBUS_MAX_LENGTH,
+    MODBUS_MIN_LENGTH, MODBUS_PROTOCOL_ID,
 };
 use crate::mqtt::{
     parse_mqtt_fixed_header, parse_mqtt_fixed_header_relaxed, MqttFixedHeader, MqttPacketType,
@@ -2109,6 +2116,497 @@ fn process_kiss_ingress(payload: &[u8], ctx: &KissIngressContext<'_>) -> Option<
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct ExtractedModbus {
+    header: Option<MbapHeader>,
+    inspection: Option<ModbusInspection>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModbusIngressContext<'a> {
+    modbus_cfg: Option<&'a ModbusConfig>,
+    stats: &'a StreamStats,
+    event_buffer: &'a DiagnosticBuffer,
+    stream_id: &'a str,
+    src_endpoint: &'a str,
+    primary_dest: &'a str,
+    transport: TransportType,
+}
+
+fn validate_and_parse_modbus(
+    payload: &[u8],
+    cfg: &ModbusConfig,
+) -> Result<MbapHeader, ModbusParseError> {
+    if payload.len() < MBAP_HEADER_LEN {
+        return Err(ModbusParseError::TruncatedHeader);
+    }
+
+    let transaction_id = u16::from_be_bytes([payload[0], payload[1]]);
+    let protocol_id = u16::from_be_bytes([payload[2], payload[3]]);
+    if cfg.validate_protocol_id && protocol_id != MODBUS_PROTOCOL_ID {
+        return Err(ModbusParseError::InvalidProtocolId(protocol_id));
+    }
+
+    let length = u16::from_be_bytes([payload[4], payload[5]]);
+    if cfg.validate_length {
+        if !(MODBUS_MIN_LENGTH..=MODBUS_MAX_LENGTH).contains(&length) {
+            return Err(ModbusParseError::LengthOutOfRange(length));
+        }
+        let total_declared_len = 6 + length as usize;
+        if payload.len() < total_declared_len {
+            return Err(ModbusParseError::TruncatedPayload);
+        }
+    }
+
+    let unit_id = payload[6];
+    let function_code = if payload.len() > 7 { payload[7] } else { 0 };
+    let is_exception = (function_code & 0x80) != 0;
+    let (exception_code, exception) = if is_exception && payload.len() > 8 {
+        let code = payload[8];
+        (Some(code), ModbusExceptionCode::from_u8(code))
+    } else {
+        (None, None)
+    };
+
+    Ok(MbapHeader {
+        transaction_id,
+        protocol_id,
+        length,
+        unit_id,
+        function_code,
+        is_exception,
+        exception_code,
+        exception,
+    })
+}
+
+fn process_modbus_ingress(
+    payload: &[u8],
+    ctx: &ModbusIngressContext<'_>,
+) -> Option<ExtractedModbus> {
+    let ModbusIngressContext {
+        modbus_cfg,
+        stats,
+        event_buffer,
+        stream_id,
+        src_endpoint,
+        primary_dest,
+        transport,
+    } = *ctx;
+
+    let Some(modbus_cfg) = modbus_cfg else {
+        return Some(ExtractedModbus::default());
+    };
+    if !modbus_cfg.enabled {
+        return Some(ExtractedModbus::default());
+    }
+
+    if modbus_cfg.max_frame_size > 0 && payload.len() > modbus_cfg.max_frame_size {
+        stats.validation_errors.fetch_add(1, Ordering::Relaxed);
+        if !modbus_cfg.passthrough_on_error {
+            stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+            let drop_reason = format!(
+                "oversized Modbus TCP frame: {} bytes exceeds configured max_frame_size {}",
+                payload.len(),
+                modbus_cfg.max_frame_size
+            );
+            eprintln!(
+                "[stream {}] Dropped invalid Modbus {} packet: {}",
+                stream_id, transport, drop_reason
+            );
+            event_buffer.emit(
+                DiagnosticEvent::new(
+                    event_buffer.clock().monotonic_nanos(),
+                    event_buffer.clock().wall_clock_nanos(),
+                    stream_id,
+                    DiagnosticStage::Dropped,
+                    transport,
+                    payload.len() as u64,
+                )
+                .with_source(src_endpoint)
+                .with_destination(primary_dest)
+                .with_reason(drop_reason),
+            );
+            return None;
+        } else {
+            let fail_reason = format!(
+                "Modbus validation failed (passthrough): frame size {} exceeds max_frame_size {}",
+                payload.len(),
+                modbus_cfg.max_frame_size
+            );
+            eprintln!(
+                "[stream {}] Modbus validation failed (passthrough): {}",
+                stream_id, fail_reason
+            );
+            event_buffer.emit(
+                DiagnosticEvent::new(
+                    event_buffer.clock().monotonic_nanos(),
+                    event_buffer.clock().wall_clock_nanos(),
+                    stream_id,
+                    DiagnosticStage::Failure,
+                    transport,
+                    payload.len() as u64,
+                )
+                .with_source(src_endpoint)
+                .with_destination(primary_dest)
+                .with_reason(fail_reason),
+            );
+            return Some(ExtractedModbus::default());
+        }
+    }
+
+    match validate_and_parse_modbus(payload, modbus_cfg) {
+        Err(parse_err) => {
+            stats.validation_errors.fetch_add(1, Ordering::Relaxed);
+            if !modbus_cfg.passthrough_on_error {
+                stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+                let drop_reason = format!("invalid Modbus TCP packet: {parse_err}");
+                eprintln!(
+                    "[stream {}] Dropped invalid Modbus {} packet: {}",
+                    stream_id, transport, drop_reason
+                );
+                event_buffer.emit(
+                    DiagnosticEvent::new(
+                        event_buffer.clock().monotonic_nanos(),
+                        event_buffer.clock().wall_clock_nanos(),
+                        stream_id,
+                        DiagnosticStage::Dropped,
+                        transport,
+                        payload.len() as u64,
+                    )
+                    .with_source(src_endpoint)
+                    .with_destination(primary_dest)
+                    .with_reason(drop_reason),
+                );
+                None
+            } else {
+                let fail_reason = format!("Modbus validation failed (passthrough): {parse_err}");
+                eprintln!(
+                    "[stream {}] Modbus validation failed (passthrough): {}",
+                    stream_id, fail_reason
+                );
+                event_buffer.emit(
+                    DiagnosticEvent::new(
+                        event_buffer.clock().monotonic_nanos(),
+                        event_buffer.clock().wall_clock_nanos(),
+                        stream_id,
+                        DiagnosticStage::Failure,
+                        transport,
+                        payload.len() as u64,
+                    )
+                    .with_source(src_endpoint)
+                    .with_destination(primary_dest)
+                    .with_reason(fail_reason),
+                );
+                Some(ExtractedModbus::default())
+            }
+        }
+        Ok(header) => {
+            if let Some(ref allowed_units) = modbus_cfg.filter_unit_ids {
+                if !allowed_units.contains(&header.unit_id) {
+                    stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+                    stats.validation_errors.fetch_add(1, Ordering::Relaxed);
+                    let drop_reason = format!(
+                        "Modbus unit ID {} not in configured allowlist",
+                        header.unit_id
+                    );
+                    eprintln!(
+                        "[stream {}] Dropped Modbus {} packet: {}",
+                        stream_id, transport, drop_reason
+                    );
+                    event_buffer.emit(
+                        DiagnosticEvent::new(
+                            event_buffer.clock().monotonic_nanos(),
+                            event_buffer.clock().wall_clock_nanos(),
+                            stream_id,
+                            DiagnosticStage::Dropped,
+                            transport,
+                            payload.len() as u64,
+                        )
+                        .with_source(src_endpoint)
+                        .with_destination(primary_dest)
+                        .with_modbus_metadata(header)
+                        .with_reason(drop_reason),
+                    );
+                    return None;
+                }
+            }
+
+            if let Some(ref allowed_fcs) = modbus_cfg.filter_function_codes {
+                let base_fc = header.function_code & 0x7F;
+                if !allowed_fcs.contains(&base_fc) && !allowed_fcs.contains(&header.function_code) {
+                    stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+                    stats.validation_errors.fetch_add(1, Ordering::Relaxed);
+                    let drop_reason = format!(
+                        "Modbus function code {} not in configured allowlist",
+                        header.function_code
+                    );
+                    eprintln!(
+                        "[stream {}] Dropped Modbus {} packet: {}",
+                        stream_id, transport, drop_reason
+                    );
+                    event_buffer.emit(
+                        DiagnosticEvent::new(
+                            event_buffer.clock().monotonic_nanos(),
+                            event_buffer.clock().wall_clock_nanos(),
+                            stream_id,
+                            DiagnosticStage::Dropped,
+                            transport,
+                            payload.len() as u64,
+                        )
+                        .with_source(src_endpoint)
+                        .with_destination(primary_dest)
+                        .with_modbus_metadata(header)
+                        .with_reason(drop_reason),
+                    );
+                    return None;
+                }
+            }
+
+            let mut insp = ModbusInspection::from_header(&header);
+            insp.monotonic_timestamp = Some(event_buffer.clock().monotonic_nanos());
+            insp.wall_clock_timestamp = Some(event_buffer.clock().wall_clock_nanos());
+            insp.stream_id = Some(stream_id.to_string());
+
+            let mut insp_ev: DiagnosticEvent = insp.clone().into();
+            insp_ev.transport = transport;
+            insp_ev.payload_length = payload.len() as u64;
+            insp_ev.source_endpoint = Some(src_endpoint.to_string());
+            insp_ev.destination_endpoint = Some(primary_dest.to_string());
+            event_buffer.emit(insp_ev);
+
+            Some(ExtractedModbus {
+                header: Some(header),
+                inspection: Some(insp),
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExtractedDnp3 {
+    metadata: Option<Dnp3Metadata>,
+    inspection: Option<Dnp3Inspection>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Dnp3IngressContext<'a> {
+    dnp3_cfg: Option<&'a Dnp3Config>,
+    stats: &'a StreamStats,
+    event_buffer: &'a DiagnosticBuffer,
+    stream_id: &'a str,
+    src_endpoint: &'a str,
+    primary_dest: &'a str,
+    transport: TransportType,
+}
+
+fn process_dnp3_ingress(payload: &[u8], ctx: &Dnp3IngressContext<'_>) -> Option<ExtractedDnp3> {
+    let Dnp3IngressContext {
+        dnp3_cfg,
+        stats,
+        event_buffer,
+        stream_id,
+        src_endpoint,
+        primary_dest,
+        transport,
+    } = *ctx;
+
+    let Some(dnp3_cfg) = dnp3_cfg else {
+        return Some(ExtractedDnp3::default());
+    };
+    if !dnp3_cfg.enabled {
+        return Some(ExtractedDnp3::default());
+    }
+
+    if dnp3_cfg.max_frame_size > 0 && payload.len() > dnp3_cfg.max_frame_size {
+        stats.validation_errors.fetch_add(1, Ordering::Relaxed);
+        if !dnp3_cfg.passthrough_on_error {
+            stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+            let drop_reason = format!(
+                "oversized DNP3 frame: {} bytes exceeds configured max_frame_size {}",
+                payload.len(),
+                dnp3_cfg.max_frame_size
+            );
+            eprintln!(
+                "[stream {}] Dropped invalid DNP3 {} packet: {}",
+                stream_id, transport, drop_reason
+            );
+            event_buffer.emit(
+                DiagnosticEvent::new(
+                    event_buffer.clock().monotonic_nanos(),
+                    event_buffer.clock().wall_clock_nanos(),
+                    stream_id,
+                    DiagnosticStage::Dropped,
+                    transport,
+                    payload.len() as u64,
+                )
+                .with_source(src_endpoint)
+                .with_destination(primary_dest)
+                .with_reason(drop_reason),
+            );
+            return None;
+        } else {
+            let fail_reason = format!(
+                "DNP3 validation failed (passthrough): frame size {} exceeds max_frame_size {}",
+                payload.len(),
+                dnp3_cfg.max_frame_size
+            );
+            eprintln!(
+                "[stream {}] DNP3 validation failed (passthrough): {}",
+                stream_id, fail_reason
+            );
+            event_buffer.emit(
+                DiagnosticEvent::new(
+                    event_buffer.clock().monotonic_nanos(),
+                    event_buffer.clock().wall_clock_nanos(),
+                    stream_id,
+                    DiagnosticStage::Failure,
+                    transport,
+                    payload.len() as u64,
+                )
+                .with_source(src_endpoint)
+                .with_destination(primary_dest)
+                .with_reason(fail_reason),
+            );
+            return Some(ExtractedDnp3::default());
+        }
+    }
+
+    match parse_dnp3_frame(payload, dnp3_cfg.validate_crc) {
+        Err(parse_err) => {
+            stats.validation_errors.fetch_add(1, Ordering::Relaxed);
+            if !dnp3_cfg.passthrough_on_error {
+                stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+                let drop_reason = format!("invalid DNP3 packet: {parse_err}");
+                eprintln!(
+                    "[stream {}] Dropped invalid DNP3 {} packet: {}",
+                    stream_id, transport, drop_reason
+                );
+                event_buffer.emit(
+                    DiagnosticEvent::new(
+                        event_buffer.clock().monotonic_nanos(),
+                        event_buffer.clock().wall_clock_nanos(),
+                        stream_id,
+                        DiagnosticStage::Dropped,
+                        transport,
+                        payload.len() as u64,
+                    )
+                    .with_source(src_endpoint)
+                    .with_destination(primary_dest)
+                    .with_reason(drop_reason),
+                );
+                None
+            } else {
+                let fail_reason = format!("DNP3 validation failed (passthrough): {parse_err}");
+                eprintln!(
+                    "[stream {}] DNP3 validation failed (passthrough): {}",
+                    stream_id, fail_reason
+                );
+                event_buffer.emit(
+                    DiagnosticEvent::new(
+                        event_buffer.clock().monotonic_nanos(),
+                        event_buffer.clock().wall_clock_nanos(),
+                        stream_id,
+                        DiagnosticStage::Failure,
+                        transport,
+                        payload.len() as u64,
+                    )
+                    .with_source(src_endpoint)
+                    .with_destination(primary_dest)
+                    .with_reason(fail_reason),
+                );
+                Some(ExtractedDnp3::default())
+            }
+        }
+        Ok(frame) => {
+            if let Some(ref allowed_sources) = dnp3_cfg.filter_sources {
+                if !allowed_sources.contains(&frame.source) {
+                    stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+                    stats.validation_errors.fetch_add(1, Ordering::Relaxed);
+                    let drop_reason = format!(
+                        "DNP3 source address {} not in configured allowlist",
+                        frame.source
+                    );
+                    eprintln!(
+                        "[stream {}] Dropped DNP3 {} packet: {}",
+                        stream_id, transport, drop_reason
+                    );
+                    event_buffer.emit(
+                        DiagnosticEvent::new(
+                            event_buffer.clock().monotonic_nanos(),
+                            event_buffer.clock().wall_clock_nanos(),
+                            stream_id,
+                            DiagnosticStage::Dropped,
+                            transport,
+                            payload.len() as u64,
+                        )
+                        .with_source(src_endpoint)
+                        .with_destination(primary_dest)
+                        .with_dnp3_metadata(frame.metadata.clone())
+                        .with_reason(drop_reason),
+                    );
+                    return None;
+                }
+            }
+
+            if let Some(ref allowed_dests) = dnp3_cfg.filter_destinations {
+                if !allowed_dests.contains(&frame.destination) {
+                    stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+                    stats.validation_errors.fetch_add(1, Ordering::Relaxed);
+                    let drop_reason = format!(
+                        "DNP3 destination address {} not in configured allowlist",
+                        frame.destination
+                    );
+                    eprintln!(
+                        "[stream {}] Dropped DNP3 {} packet: {}",
+                        stream_id, transport, drop_reason
+                    );
+                    event_buffer.emit(
+                        DiagnosticEvent::new(
+                            event_buffer.clock().monotonic_nanos(),
+                            event_buffer.clock().wall_clock_nanos(),
+                            stream_id,
+                            DiagnosticStage::Dropped,
+                            transport,
+                            payload.len() as u64,
+                        )
+                        .with_source(src_endpoint)
+                        .with_destination(primary_dest)
+                        .with_dnp3_metadata(frame.metadata.clone())
+                        .with_reason(drop_reason),
+                    );
+                    return None;
+                }
+            }
+
+            let mut insp = Dnp3Inspection::from_frame(&frame);
+            insp.monotonic_timestamp = Some(event_buffer.clock().monotonic_nanos());
+            insp.wall_clock_timestamp = Some(event_buffer.clock().wall_clock_nanos());
+            insp.stream_id = Some(stream_id.to_string());
+
+            let mut insp_ev: DiagnosticEvent = insp.clone().into();
+            insp_ev.transport = transport;
+            insp_ev.payload_length = payload.len() as u64;
+            insp_ev.source_endpoint = Some(src_endpoint.to_string());
+            insp_ev.destination_endpoint = Some(primary_dest.to_string());
+            event_buffer.emit(insp_ev);
+
+            Some(ExtractedDnp3 {
+                metadata: Some(frame.metadata),
+                inspection: Some(insp),
+            })
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Bpv7IngressContext<'a> {
     bpv7_cfg: Option<&'a Bpv7InspectionConfig>,
@@ -2634,6 +3132,8 @@ impl StreamRunner {
                 let recv_rtp_config = stream.rtp.clone();
                 let recv_mqtt_config = stream.mqtt.clone();
                 let recv_kiss_config = stream.kiss.clone();
+                let recv_modbus_config = stream.modbus.clone();
+                let recv_dnp3_config = stream.dnp3.clone();
                 let recv_bpv7_config = stream.inspection.as_ref().and_then(|i| i.bpv7.clone());
                 let recv_ltp_config = stream.inspection.as_ref().and_then(|i| i.ltp.clone());
                 let recv_srt_config = stream.inspection.as_ref().and_then(|i| i.srt.clone());
@@ -2719,6 +3219,36 @@ impl StreamRunner {
                                     payload_slice,
                                     &KissIngressContext {
                                         kiss_cfg: recv_kiss_config.as_ref(),
+                                        stats: &recv_stats,
+                                        event_buffer: &recv_event_buffer,
+                                        stream_id: &recv_stream_id,
+                                        src_endpoint: &src_endpoint,
+                                        primary_dest: &recv_primary_dest,
+                                        transport: TransportType::Udp,
+                                    },
+                                ) else {
+                                    continue;
+                                };
+
+                                let Some(modbus_info) = process_modbus_ingress(
+                                    payload_slice,
+                                    &ModbusIngressContext {
+                                        modbus_cfg: recv_modbus_config.as_ref(),
+                                        stats: &recv_stats,
+                                        event_buffer: &recv_event_buffer,
+                                        stream_id: &recv_stream_id,
+                                        src_endpoint: &src_endpoint,
+                                        primary_dest: &recv_primary_dest,
+                                        transport: TransportType::Udp,
+                                    },
+                                ) else {
+                                    continue;
+                                };
+
+                                let Some(dnp3_info) = process_dnp3_ingress(
+                                    payload_slice,
+                                    &Dnp3IngressContext {
+                                        dnp3_cfg: recv_dnp3_config.as_ref(),
                                         stats: &recv_stats,
                                         event_buffer: &recv_event_buffer,
                                         stream_id: &recv_stream_id,
@@ -2904,6 +3434,18 @@ impl StreamRunner {
                                         if let Some(ref ax25) = kiss_info.ax25_frame {
                                             ev = ev.with_ax25_frame(ax25);
                                         }
+                                    }
+                                    if let Some(ref header) = modbus_info.header {
+                                        ev = ev.with_modbus_metadata(*header);
+                                    }
+                                    if let Some(ref insp) = modbus_info.inspection {
+                                        ev.modbus_inspection = Some(insp.clone());
+                                    }
+                                    if let Some(ref meta) = dnp3_info.metadata {
+                                        ev = ev.with_dnp3_metadata(meta.clone());
+                                    }
+                                    if let Some(ref insp) = dnp3_info.inspection {
+                                        ev.dnp3_inspection = Some(insp.clone());
                                     }
                                     if let Some(ref h) = hex_prev {
                                         ev = ev.with_hex_preview(h);
@@ -3109,6 +3651,8 @@ impl StreamRunner {
                 let rtp_config_for_tcp = stream.rtp.clone();
                 let mqtt_config_for_tcp = stream.mqtt.clone();
                 let kiss_config_for_tcp = stream.kiss.clone();
+                let modbus_config_for_tcp = stream.modbus.clone();
+                let dnp3_config_for_tcp = stream.dnp3.clone();
                 let bpv7_config_for_tcp = stream.inspection.as_ref().and_then(|i| i.bpv7.clone());
                 let ltp_config_for_tcp = stream.inspection.as_ref().and_then(|i| i.ltp.clone());
                 let srt_config_for_tcp = stream.inspection.as_ref().and_then(|i| i.srt.clone());
@@ -3162,6 +3706,8 @@ impl StreamRunner {
                                         let cl_rtp_config = rtp_config_for_tcp.clone();
                                         let cl_mqtt_config = mqtt_config_for_tcp.clone();
                                         let cl_kiss_config = kiss_config_for_tcp.clone();
+                                        let cl_modbus_config = modbus_config_for_tcp.clone();
+                                        let cl_dnp3_config = dnp3_config_for_tcp.clone();
                                         let cl_bpv7_config = bpv7_config_for_tcp.clone();
                                         let cl_ltp_config = ltp_config_for_tcp.clone();
                                         let cl_srt_config = srt_config_for_tcp.clone();
@@ -3260,6 +3806,39 @@ impl StreamRunner {
                                                             &payload,
                                                             &KissIngressContext {
                                                                 kiss_cfg: cl_kiss_config.as_ref(),
+                                                                stats: &cl_stats,
+                                                                event_buffer: &cl_event_buffer,
+                                                                stream_id: &cl_stream_id,
+                                                                src_endpoint: &src_endpoint,
+                                                                primary_dest: &cl_primary_dest,
+                                                                transport: TransportType::Tcp,
+                                                            },
+                                                        ) else {
+                                                            continue;
+                                                        };
+
+                                                        let Some(modbus_info) =
+                                                            process_modbus_ingress(
+                                                                &payload,
+                                                                &ModbusIngressContext {
+                                                                    modbus_cfg: cl_modbus_config
+                                                                        .as_ref(),
+                                                                    stats: &cl_stats,
+                                                                    event_buffer: &cl_event_buffer,
+                                                                    stream_id: &cl_stream_id,
+                                                                    src_endpoint: &src_endpoint,
+                                                                    primary_dest: &cl_primary_dest,
+                                                                    transport: TransportType::Tcp,
+                                                                },
+                                                            )
+                                                        else {
+                                                            continue;
+                                                        };
+
+                                                        let Some(dnp3_info) = process_dnp3_ingress(
+                                                            &payload,
+                                                            &Dnp3IngressContext {
+                                                                dnp3_cfg: cl_dnp3_config.as_ref(),
                                                                 stats: &cl_stats,
                                                                 event_buffer: &cl_event_buffer,
                                                                 stream_id: &cl_stream_id,
@@ -3471,6 +4050,18 @@ impl StreamRunner {
                                                                 if let Some(ref ax25) = kiss_info.ax25_frame {
                                                                     ev = ev.with_ax25_frame(ax25);
                                                                 }
+                                                            }
+                                                            if let Some(ref header) = modbus_info.header {
+                                                                ev = ev.with_modbus_metadata(*header);
+                                                            }
+                                                            if let Some(ref insp) = modbus_info.inspection {
+                                                                ev.modbus_inspection = Some(insp.clone());
+                                                            }
+                                                            if let Some(ref meta) = dnp3_info.metadata {
+                                                                ev = ev.with_dnp3_metadata(meta.clone());
+                                                            }
+                                                            if let Some(ref insp) = dnp3_info.inspection {
+                                                                ev.dnp3_inspection = Some(insp.clone());
                                                             }
                                                             if let Some(ref h) = hex_prev {
                                                                 ev = ev.with_hex_preview(h);
@@ -3766,6 +4357,8 @@ impl StreamRunner {
                         let conn_rtp_tracker = rtp_tracker_for_tcp.as_ref().map(Arc::clone);
                         let conn_mqtt_config = mqtt_config_for_tcp.clone();
                         let conn_kiss_config = kiss_config_for_tcp.clone();
+                        let conn_modbus_config = modbus_config_for_tcp.clone();
+                        let conn_dnp3_config = dnp3_config_for_tcp.clone();
                         let recv_handle = thread::spawn(move || {
                             let mut backoff = Duration::from_millis(50);
                             let max_backoff = Duration::from_millis(1000);
@@ -3897,6 +4490,36 @@ impl StreamRunner {
                                                         &payload,
                                                         &KissIngressContext {
                                                             kiss_cfg: conn_kiss_config.as_ref(),
+                                                            stats: &recv_stats,
+                                                            event_buffer: &recv_event_buffer,
+                                                            stream_id: &recv_stream_id,
+                                                            src_endpoint: &src_endpoint,
+                                                            primary_dest: &recv_primary_dest,
+                                                            transport: TransportType::Tcp,
+                                                        },
+                                                    ) else {
+                                                        continue;
+                                                    };
+
+                                                    let Some(modbus_info) = process_modbus_ingress(
+                                                        &payload,
+                                                        &ModbusIngressContext {
+                                                            modbus_cfg: conn_modbus_config.as_ref(),
+                                                            stats: &recv_stats,
+                                                            event_buffer: &recv_event_buffer,
+                                                            stream_id: &recv_stream_id,
+                                                            src_endpoint: &src_endpoint,
+                                                            primary_dest: &recv_primary_dest,
+                                                            transport: TransportType::Tcp,
+                                                        },
+                                                    ) else {
+                                                        continue;
+                                                    };
+
+                                                    let Some(dnp3_info) = process_dnp3_ingress(
+                                                        &payload,
+                                                        &Dnp3IngressContext {
+                                                            dnp3_cfg: conn_dnp3_config.as_ref(),
                                                             stats: &recv_stats,
                                                             event_buffer: &recv_event_buffer,
                                                             stream_id: &recv_stream_id,
@@ -4090,6 +4713,18 @@ impl StreamRunner {
                                                             if let Some(ref ax25) = kiss_info.ax25_frame {
                                                                 ev = ev.with_ax25_frame(ax25);
                                                             }
+                                                        }
+                                                        if let Some(ref header) = modbus_info.header {
+                                                            ev = ev.with_modbus_metadata(*header);
+                                                        }
+                                                        if let Some(ref insp) = modbus_info.inspection {
+                                                            ev.modbus_inspection = Some(insp.clone());
+                                                        }
+                                                        if let Some(ref meta) = dnp3_info.metadata {
+                                                            ev = ev.with_dnp3_metadata(meta.clone());
+                                                        }
+                                                        if let Some(ref insp) = dnp3_info.inspection {
+                                                            ev.dnp3_inspection = Some(insp.clone());
                                                         }
                                                         if let Some(ref h) = hex_prev {
                                                             ev = ev.with_hex_preview(h);
@@ -4363,6 +4998,8 @@ impl StreamRunner {
         let fwd_stream_mqtt_framing = stream.mqtt.as_ref().and_then(|m| m.framing);
         let fwd_stream_kiss = stream.kiss.clone();
         let fwd_stream_kiss_framing = stream.kiss.as_ref().and_then(|k| k.framing);
+        let fwd_stream_modbus_framing = stream.modbus.as_ref().and_then(|m| m.framing);
+        let fwd_stream_dnp3_framing = stream.dnp3.as_ref().and_then(|d| d.framing);
         let fwd_stream_multicast = stream.multicast.clone();
 
         let fwd_handle = thread::spawn(move || {
@@ -4403,6 +5040,8 @@ impl StreamRunner {
                             .or(fwd_stream_mavlink_framing)
                             .or(fwd_stream_mqtt_framing)
                             .or(fwd_stream_kiss_framing)
+                            .or(fwd_stream_modbus_framing)
+                            .or(fwd_stream_dnp3_framing)
                             .unwrap_or_default();
                         Some(TcpDestinationConnection::new(
                             d.address.clone(),
@@ -6959,5 +7598,369 @@ instances:
 
         relay.stop();
         Ok(())
+    }
+
+    #[test]
+    fn test_modbus_valid_forwarding_transmits_unmodified_and_records_metadata() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-modbus"
+    streams:
+      - id: "s-modbus-valid"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+        modbus:
+          enabled: true
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        let pkt = crate::modbus::encode_modbus_frame(0x1234, 7, 3, &[0x00, 0x0A, 0x00, 0x02]);
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender.send_to(&pkt, ingress_addr).expect("send modbus");
+
+        let mut buf = [0u8; 256];
+        let (n, _) = sink.recv_from(&mut buf).expect("recv forwarded");
+        assert_eq!(
+            &buf[..n],
+            pkt.as_slice(),
+            "Modbus TCP payload must be transmitted unmodified"
+        );
+
+        thread::sleep(Duration::from_millis(50));
+        let stats = relay.stream_stats("s-modbus-valid").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.forwarded_packets, 1);
+        assert_eq!(stats.dropped_packets, 0);
+
+        let snap = relay.event_buffer().snapshot();
+        let insp_ev = snap
+            .events
+            .iter()
+            .find(|e| e.stage == DiagnosticStage::ModbusInspection)
+            .expect("ModbusInspection event must be recorded");
+        assert_eq!(insp_ev.modbus_transaction_id, Some(0x1234));
+        assert_eq!(insp_ev.modbus_protocol_id, Some(0));
+        assert_eq!(insp_ev.modbus_unit_id, Some(7));
+        assert_eq!(insp_ev.modbus_function_code, Some(3));
+        assert_eq!(insp_ev.modbus_is_exception, Some(false));
+        assert!(insp_ev.modbus_metadata.is_some());
+
+        relay.stop();
+    }
+
+    #[test]
+    fn test_modbus_unit_id_filter_drops_mismatch_and_increments_counters() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("set timeout");
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-modbus-filter"
+    streams:
+      - id: "s-modbus-unit-filter"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+        modbus:
+          enabled: true
+          filter_unit_ids: [1, 2]
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        // Unit ID 99 is not in [1, 2] -> must be dropped
+        let disallowed = crate::modbus::encode_modbus_frame(1, 99, 3, &[0x00, 0x00, 0x00, 0x01]);
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&disallowed, ingress_addr)
+            .expect("send disallowed");
+
+        let mut buf = [0u8; 256];
+        assert!(
+            sink.recv_from(&mut buf).is_err(),
+            "disallowed unit ID must not be forwarded"
+        );
+
+        let stats = relay.stream_stats("s-modbus-unit-filter").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.dropped_packets, 1);
+        assert_eq!(stats.drops_validation, 1);
+        assert_eq!(stats.forwarded_packets, 0);
+
+        relay.stop();
+    }
+
+    #[test]
+    fn test_modbus_malformed_dropped_by_default() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("set timeout");
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-modbus-drop"
+    streams:
+      - id: "s-modbus-drop"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+        modbus:
+          enabled: true
+          passthrough_on_error: false
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        // Invalid Protocol ID (0x0001 instead of 0x0000)
+        let malformed = [
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x06, 0x01, 0x03, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&malformed, ingress_addr)
+            .expect("send malformed");
+
+        let mut buf = [0u8; 256];
+        assert!(
+            sink.recv_from(&mut buf).is_err(),
+            "malformed Modbus packet must be dropped by default"
+        );
+
+        let stats = relay.stream_stats("s-modbus-drop").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.dropped_packets, 1);
+        assert_eq!(stats.drops_validation, 1);
+        assert_eq!(stats.validation_errors, 1);
+        assert_eq!(stats.forwarded_packets, 0);
+
+        relay.stop();
+    }
+
+    #[test]
+    fn test_modbus_malformed_passthrough_on_error_forwards_and_records_failure() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-modbus-pt"
+    streams:
+      - id: "s-modbus-pt"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+        modbus:
+          enabled: true
+          passthrough_on_error: true
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        let malformed = [
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x06, 0x01, 0x03, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&malformed, ingress_addr)
+            .expect("send malformed");
+
+        let mut buf = [0u8; 256];
+        let (n, _) = sink.recv_from(&mut buf).expect("recv passthrough");
+        assert_eq!(
+            &buf[..n],
+            &malformed,
+            "malformed Modbus packet must be forwarded unmodified under passthrough_on_error"
+        );
+
+        let stats = relay.stream_stats("s-modbus-pt").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.validation_errors, 1);
+        assert_eq!(stats.dropped_packets, 0);
+        assert_eq!(stats.forwarded_packets, 1);
+
+        let snap = relay.event_buffer().snapshot();
+        assert!(
+            snap.events
+                .iter()
+                .any(|e| e.stage == DiagnosticStage::Failure && e.stream_id == "s-modbus-pt"),
+            "validation failure event must be recorded"
+        );
+
+        relay.stop();
+    }
+
+    #[test]
+    fn test_dnp3_destination_allowlist_drops_mismatch_and_increments_counters() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("set timeout");
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-dnp3-filter"
+    streams:
+      - id: "s-dnp3-filter"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+        dnp3:
+          enabled: true
+          validate_crc: true
+          filter_destinations: [10]
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        // Destination 20 is not in [10] -> must be dropped
+        let disallowed = crate::dnp3::encode_dnp3_frame(0xC0, 20, 1, &[0xC0, 0x01]);
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&disallowed, ingress_addr)
+            .expect("send disallowed dnp3");
+
+        let mut buf = [0u8; 256];
+        assert!(
+            sink.recv_from(&mut buf).is_err(),
+            "DNP3 packet with disallowed destination must not be forwarded"
+        );
+
+        let stats = relay.stream_stats("s-dnp3-filter").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.dropped_packets, 1);
+        assert_eq!(stats.drops_validation, 1);
+        assert_eq!(stats.forwarded_packets, 0);
+
+        relay.stop();
+    }
+
+    #[test]
+    fn test_industrial_unconfigured_stream_byte_identical_delivery_no_overhead() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-unconf-ind"
+    streams:
+      - id: "s-unconf-ind"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        // Arbitrary raw bytes that are neither valid Modbus nor valid DNP3
+        let raw_payload = b"raw-non-industrial-\x00\xFF\x05\x64\x01\x02".to_vec();
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&raw_payload, ingress_addr)
+            .expect("send raw");
+
+        let mut buf = [0u8; 256];
+        let (n, _) = sink.recv_from(&mut buf).expect("recv raw");
+        assert_eq!(
+            &buf[..n],
+            raw_payload.as_slice(),
+            "unconfigured stream must forward arbitrary datagrams byte-identically"
+        );
+
+        let stats = relay.stream_stats("s-unconf-ind").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.forwarded_packets, 1);
+        assert_eq!(stats.dropped_packets, 0);
+        assert_eq!(stats.validation_errors, 0);
+
+        let snap = relay.event_buffer().snapshot();
+        assert!(
+            !snap
+                .events
+                .iter()
+                .any(|e| e.modbus_transaction_id.is_some() || e.dnp3_destination.is_some()),
+            "unconfigured stream must not emit Modbus or DNP3 metadata"
+        );
+
+        relay.stop();
     }
 }
