@@ -17,14 +17,14 @@ use crate::ccsds::{parse_and_validate_ccsds_packet, CcsdsParseError, CcsdsSequen
 use crate::config::{
     Bpv7InspectionConfig, CcsdsConfig, Config, ConnectionMode, Dnp3Config, DropPolicy,
     EndpointConfig, FramingMode, InstanceConfig, KissConfig, LtpInspectionConfig, MavlinkConfig,
-    ModbusConfig, MqttConfig, OperationalMode, RtpConfig, SrtInspectionConfig, StreamConfig,
-    TransportType,
+    ModbusConfig, MqttConfig, OperationalMode, QuicConfig, RtpConfig, SrtInspectionConfig,
+    StreamConfig, TransportType,
 };
 use crate::diagnostics::{
     kiss_command_name, Ax25Metadata, BundleInspection, DiagnosticBuffer, DiagnosticEvent,
     DiagnosticStage, DiagnosticTestState, Dnp3Inspection, KissInspection, KissMetadata,
     LtpInspection, MavlinkInspection, MavlinkMetadata, ModbusInspection, MqttInspection,
-    MqttMetadata, RtpInspection, RtpMetadata, SequenceState, SequenceTracker,
+    MqttMetadata, QuicInspection, RtpInspection, RtpMetadata, SequenceState, SequenceTracker,
     SequenceTrackingEvent, SrtInspection,
 };
 use crate::dnp3::{parse_dnp3_frame, Dnp3Metadata};
@@ -42,6 +42,7 @@ use crate::mqtt::{
     parse_mqtt_fixed_header, parse_mqtt_fixed_header_relaxed, MqttFixedHeader, MqttPacketType,
     MqttParseError, MqttParseStatus,
 };
+use crate::quic::{parse_quic_header, QuicMetadata, QuicPacketType, QuicParseStatus};
 use crate::rtp::{evaluate_rtp_header, RtpHeader, RtpParseStatus, RtpSequenceTracker};
 use crate::srt::{evaluate_srt_header, SrtParseStatus};
 
@@ -2936,6 +2937,203 @@ fn process_srt_ingress(payload: &[u8], ctx: &SrtIngressContext<'_>) -> Extracted
     extracted
 }
 
+#[derive(Debug, Clone, Copy)]
+struct QuicIngressContext<'a> {
+    quic_cfg: Option<&'a QuicConfig>,
+    stats: &'a StreamStats,
+    event_buffer: &'a DiagnosticBuffer,
+    stream_id: &'a str,
+    src_endpoint: &'a str,
+    primary_dest: &'a str,
+    transport: TransportType,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExtractedQuic {
+    status: Option<QuicParseStatus>,
+    metadata: Option<QuicMetadata>,
+    inspection: Option<QuicInspection>,
+}
+
+fn quic_packet_type_matches(packet_type: QuicPacketType, configured: &str) -> bool {
+    match configured.to_ascii_lowercase().as_str() {
+        "initial" => packet_type == QuicPacketType::Initial,
+        "0rtt" | "zero_rtt" => packet_type == QuicPacketType::ZeroRtt,
+        "handshake" => packet_type == QuicPacketType::Handshake,
+        "retry" => packet_type == QuicPacketType::Retry,
+        "version_negotiation" => packet_type == QuicPacketType::VersionNegotiation,
+        "short" => packet_type == QuicPacketType::Short,
+        _ => false,
+    }
+}
+
+fn quic_cid_matches_allowlist(dcid: Option<&str>, allowlist: &[String]) -> bool {
+    let Some(dcid) = dcid else {
+        return false;
+    };
+    allowlist.iter().any(|entry| {
+        let normalized = entry
+            .strip_prefix("0x")
+            .or_else(|| entry.strip_prefix("0X"))
+            .unwrap_or(entry);
+        dcid.eq_ignore_ascii_case(normalized)
+    })
+}
+
+fn process_quic_ingress(payload: &[u8], ctx: &QuicIngressContext<'_>) -> Option<ExtractedQuic> {
+    let QuicIngressContext {
+        quic_cfg,
+        stats,
+        event_buffer,
+        stream_id,
+        src_endpoint,
+        primary_dest,
+        transport,
+    } = *ctx;
+
+    let Some(quic_cfg) = quic_cfg else {
+        return Some(ExtractedQuic::default());
+    };
+    if !quic_cfg.enabled {
+        return Some(ExtractedQuic::default());
+    }
+
+    match parse_quic_header(payload, quic_cfg.fixed_short_dcid_len) {
+        Ok(metadata) => {
+            let mut drop_reason: Option<String> = None;
+
+            if let Some(ref allowlist) = quic_cfg.filter_connection_ids {
+                if !quic_cid_matches_allowlist(metadata.destination_cid.as_deref(), allowlist) {
+                    drop_reason = Some(
+                        "QUIC packet dropped by connection ID filter: destination CID not in allowlist"
+                            .to_string(),
+                    );
+                }
+            }
+
+            if drop_reason.is_none() {
+                if let Some(ref versions) = quic_cfg.filter_versions {
+                    if !metadata.version.is_some_and(|v| versions.contains(&v)) {
+                        drop_reason = Some(
+                            "QUIC packet dropped by version filter: version not in allowlist"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+
+            if drop_reason.is_none() {
+                if let Some(ref packet_types) = quic_cfg.filter_packet_types {
+                    if !packet_types
+                        .iter()
+                        .any(|pt| quic_packet_type_matches(metadata.packet_type, pt))
+                    {
+                        drop_reason = Some(
+                            "QUIC packet dropped by packet type filter: packet type not in allowlist"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+
+            if let Some(reason) = drop_reason {
+                stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+
+                let ev = DiagnosticEvent::new(
+                    event_buffer.clock().monotonic_nanos(),
+                    event_buffer.clock().wall_clock_nanos(),
+                    stream_id,
+                    DiagnosticStage::Dropped,
+                    transport,
+                    payload.len() as u64,
+                )
+                .with_source(src_endpoint)
+                .with_destination(primary_dest)
+                .with_quic_metadata(metadata)
+                .with_redact_connection_ids(quic_cfg.redact_connection_ids)
+                .with_reason(reason);
+                event_buffer.emit(ev);
+                return None;
+            }
+
+            let mut insp = QuicInspection::from_metadata(metadata);
+            insp.stream_id = Some(stream_id.to_string());
+            insp.monotonic_timestamp = Some(event_buffer.clock().monotonic_nanos());
+            insp.wall_clock_timestamp = Some(event_buffer.clock().wall_clock_nanos());
+            if quic_cfg.redact_connection_ids {
+                insp.redact_connection_ids();
+            }
+
+            let redacted_meta = insp.quic_metadata.clone();
+            event_buffer.emit_quic_inspection(insp.clone(), quic_cfg.redact_connection_ids);
+
+            Some(ExtractedQuic {
+                status: Some(QuicParseStatus::Valid),
+                metadata: redacted_meta,
+                inspection: Some(insp),
+            })
+        }
+        Err(err) => {
+            stats.validation_errors.fetch_add(1, Ordering::Relaxed);
+            let parse_status = err.status();
+
+            if !quic_cfg.passthrough_on_error {
+                stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+
+                let reason = format!("QUIC validation failed: {err}");
+                eprintln!(
+                    "[stream {}] Dropped invalid QUIC {} packet: {}",
+                    stream_id, transport, reason
+                );
+
+                event_buffer.emit(
+                    DiagnosticEvent::new(
+                        event_buffer.clock().monotonic_nanos(),
+                        event_buffer.clock().wall_clock_nanos(),
+                        stream_id,
+                        DiagnosticStage::Dropped,
+                        transport,
+                        payload.len() as u64,
+                    )
+                    .with_source(src_endpoint)
+                    .with_destination(primary_dest)
+                    .with_quic_parse_status(parse_status)
+                    .with_reason(reason),
+                );
+                None
+            } else {
+                let reason = format!("QUIC validation warning (passthrough): {err}");
+                eprintln!(
+                    "[stream {}] QUIC validation failed (passthrough): {}",
+                    stream_id, reason
+                );
+
+                event_buffer.emit(
+                    DiagnosticEvent::new(
+                        event_buffer.clock().monotonic_nanos(),
+                        event_buffer.clock().wall_clock_nanos(),
+                        stream_id,
+                        DiagnosticStage::Failure,
+                        transport,
+                        payload.len() as u64,
+                    )
+                    .with_source(src_endpoint)
+                    .with_destination(primary_dest)
+                    .with_quic_parse_status(parse_status)
+                    .with_reason(reason),
+                );
+                Some(ExtractedQuic {
+                    status: Some(parse_status),
+                    metadata: None,
+                    inspection: None,
+                })
+            }
+        }
+    }
+}
+
 /// Active forwarding runner for a single stream (UDP or TCP).
 pub struct StreamRunner {
     pub stream_id: String,
@@ -3137,6 +3335,7 @@ impl StreamRunner {
                 let recv_bpv7_config = stream.inspection.as_ref().and_then(|i| i.bpv7.clone());
                 let recv_ltp_config = stream.inspection.as_ref().and_then(|i| i.ltp.clone());
                 let recv_srt_config = stream.inspection.as_ref().and_then(|i| i.srt.clone());
+                let recv_quic_config = stream.quic.clone();
 
                 let recv_handle = thread::spawn(move || {
                     let mut buf = vec![0u8; 65536];
@@ -3296,6 +3495,21 @@ impl StreamRunner {
                                     },
                                 );
 
+                                let Some(quic_info) = process_quic_ingress(
+                                    payload_slice,
+                                    &QuicIngressContext {
+                                        quic_cfg: recv_quic_config.as_ref(),
+                                        stats: &recv_stats,
+                                        event_buffer: &recv_event_buffer,
+                                        stream_id: &recv_stream_id,
+                                        src_endpoint: &src_endpoint,
+                                        primary_dest: &recv_primary_dest,
+                                        transport: TransportType::Udp,
+                                    },
+                                ) else {
+                                    continue;
+                                };
+
                                 let (generic_seq, hex_prev, ascii_prev) = {
                                     let mut tracker = recv_seq_tracker.lock().unwrap();
                                     if tracker.is_enabled() {
@@ -3446,6 +3660,15 @@ impl StreamRunner {
                                     }
                                     if let Some(ref insp) = dnp3_info.inspection {
                                         ev.dnp3_inspection = Some(insp.clone());
+                                    }
+                                    if let Some(ref meta) = quic_info.metadata {
+                                        ev = ev.with_quic_metadata(meta.clone());
+                                    }
+                                    if let Some(status) = quic_info.status {
+                                        ev.quic_parse_status = Some(status);
+                                    }
+                                    if let Some(ref insp) = quic_info.inspection {
+                                        ev.quic_inspection = Some(insp.clone());
                                     }
                                     if let Some(ref h) = hex_prev {
                                         ev = ev.with_hex_preview(h);
@@ -7959,6 +8182,355 @@ instances:
                 .iter()
                 .any(|e| e.modbus_transaction_id.is_some() || e.dnp3_destination.is_some()),
             "unconfigured stream must not emit Modbus or DNP3 metadata"
+        );
+
+        relay.stop();
+    }
+
+    fn build_test_quic_initial_packet(dcid: &[u8], scid: &[u8]) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.push(0xC0); // Long header (0x80) | Fixed bit (0x40) | Initial (0x00)
+        pkt.extend_from_slice(&0x0000_0001u32.to_be_bytes()); // QUIC v1
+        pkt.push(dcid.len() as u8);
+        pkt.extend_from_slice(dcid);
+        pkt.push(scid.len() as u8);
+        pkt.extend_from_slice(scid);
+        pkt.push(0x00); // Token length = 0
+        pkt.extend_from_slice(&[0x01, 0x10, 0x20, 0x30]); // Length/PN/payload bytes
+        pkt
+    }
+
+    #[test]
+    fn test_quic_udp_valid_initial_packet_forwards_unmodified_and_records_metadata() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-quic-valid"
+    streams:
+      - id: "s-quic-valid"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+        quic: true
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        let dcid = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let scid = [0xaa, 0xbb, 0xcc, 0xdd];
+        let pkt = build_test_quic_initial_packet(&dcid, &scid);
+
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender.send_to(&pkt, ingress_addr).expect("send quic");
+
+        let mut buf = [0u8; 256];
+        let (n, _) = sink.recv_from(&mut buf).expect("recv quic");
+        assert_eq!(
+            &buf[..n],
+            pkt.as_slice(),
+            "valid QUIC Initial packet must be forwarded unmodified"
+        );
+
+        let stats = relay.stream_stats("s-quic-valid").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.forwarded_packets, 1);
+        assert_eq!(stats.dropped_packets, 0);
+
+        let snap = relay.event_buffer().snapshot();
+        let quic_ev = snap
+            .events
+            .iter()
+            .find(|e| e.stage == DiagnosticStage::QuicInspection)
+            .expect("expected QuicInspection diagnostic event");
+        assert_eq!(quic_ev.quic_packet_type, Some(QuicPacketType::Initial));
+        assert_eq!(quic_ev.quic_dcid.as_deref(), Some("0102030405060708"));
+        assert_eq!(quic_ev.quic_scid.as_deref(), Some("aabbccdd"));
+        assert_eq!(quic_ev.quic_version, Some(1));
+        assert_eq!(quic_ev.quic_parse_status, Some(QuicParseStatus::Valid));
+
+        relay.stop();
+    }
+
+    #[test]
+    fn test_quic_udp_malformed_packet_drops_by_default_and_emits_dropped_event() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-quic-drop"
+    streams:
+      - id: "s-quic-drop"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+        quic:
+          enabled: true
+          passthrough_on_error: false
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        // Malformed QUIC Long Header: Fixed Bit (0x40) is 0 on QUIC v1
+        let malformed = [0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&malformed, ingress_addr)
+            .expect("send malformed");
+
+        let mut buf = [0u8; 256];
+        assert!(
+            sink.recv_from(&mut buf).is_err(),
+            "malformed QUIC packet must be dropped by default"
+        );
+        thread::sleep(Duration::from_millis(50));
+
+        let stats = relay.stream_stats("s-quic-drop").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.forwarded_packets, 0);
+        assert_eq!(stats.dropped_packets, 1);
+        assert_eq!(stats.drops_validation, 1);
+        assert_eq!(stats.validation_errors, 1);
+
+        let snap = relay.event_buffer().snapshot();
+        let dropped_ev = snap
+            .events
+            .iter()
+            .find(|e| e.stage == DiagnosticStage::Dropped)
+            .expect("expected Dropped diagnostic event");
+        assert_eq!(
+            dropped_ev.quic_parse_status,
+            Some(QuicParseStatus::InvalidFixedBit)
+        );
+
+        relay.stop();
+    }
+
+    #[test]
+    fn test_quic_udp_malformed_packet_passthrough_on_error_forwards_and_emits_warning() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-quic-pass"
+    streams:
+      - id: "s-quic-pass"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+        quic:
+          enabled: true
+          passthrough_on_error: true
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        // Truncated QUIC Long Header
+        let malformed = [0xC0, 0x00, 0x00];
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&malformed, ingress_addr)
+            .expect("send malformed");
+
+        let mut buf = [0u8; 256];
+        let (n, _) = sink.recv_from(&mut buf).expect("recv passthrough");
+        assert_eq!(
+            &buf[..n],
+            &malformed,
+            "malformed QUIC packet must be forwarded unmodified under passthrough_on_error"
+        );
+
+        let stats = relay.stream_stats("s-quic-pass").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.forwarded_packets, 1);
+        assert_eq!(stats.dropped_packets, 0);
+        assert_eq!(stats.validation_errors, 1);
+
+        let snap = relay.event_buffer().snapshot();
+        let warn_ev = snap
+            .events
+            .iter()
+            .find(|e| e.stage == DiagnosticStage::Failure)
+            .expect("expected Failure/warning diagnostic event");
+        assert_eq!(
+            warn_ev.quic_parse_status,
+            Some(QuicParseStatus::TruncatedHeader)
+        );
+        assert!(warn_ev
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("warning")));
+
+        relay.stop();
+    }
+
+    #[test]
+    fn test_quic_udp_dcid_allowlist_drops_non_matching_packet() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-quic-filter"
+    streams:
+      - id: "s-quic-filter"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+        quic:
+          enabled: true
+          filter_connection_ids:
+            - "1122334455667788"
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        let non_matching_pkt = build_test_quic_initial_packet(
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+            &[0xaa, 0xbb, 0xcc, 0xdd],
+        );
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&non_matching_pkt, ingress_addr)
+            .expect("send non-matching");
+
+        let mut buf = [0u8; 256];
+        assert!(
+            sink.recv_from(&mut buf).is_err(),
+            "non-matching DCID must be dropped by allowlist"
+        );
+        thread::sleep(Duration::from_millis(50));
+
+        let stats = relay.stream_stats("s-quic-filter").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.forwarded_packets, 0);
+        assert_eq!(stats.dropped_packets, 1);
+        assert_eq!(stats.drops_validation, 1);
+
+        let snap = relay.event_buffer().snapshot();
+        let drop_ev = snap
+            .events
+            .iter()
+            .find(|e| e.stage == DiagnosticStage::Dropped)
+            .expect("expected Dropped filtering event");
+        assert!(drop_ev
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("connection ID filter")));
+
+        relay.stop();
+    }
+
+    #[test]
+    fn test_quic_udp_disabled_forwards_byte_for_byte_without_parsing() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind sink");
+        sink.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+
+        let ingress = UdpSocket::bind("127.0.0.1:0").expect("bind ingress");
+        let ingress_addr = ingress.local_addr().unwrap();
+        drop(ingress);
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i-quic-off"
+    streams:
+      - id: "s-quic-off"
+        source:
+          transport: "udp"
+          address: "{ingress_addr}"
+        destination:
+          transport: "udp"
+          address: "{sink_addr}"
+"#
+        );
+        let config = Config::from_yaml_str(&yaml).expect("valid config");
+        let relay = Relay::start(&config).expect("start relay");
+        thread::sleep(Duration::from_millis(50));
+
+        // Even a malformed QUIC-like payload must be forwarded byte-for-byte without QUIC parsing
+        let raw_payload = [0x80, 0x00, 0x00, 0x00, 0x01, 0xFF, 0xAA, 0xBB];
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&raw_payload, ingress_addr)
+            .expect("send raw");
+
+        let mut buf = [0u8; 256];
+        let (n, _) = sink.recv_from(&mut buf).expect("recv raw");
+        assert_eq!(
+            &buf[..n],
+            &raw_payload,
+            "disabled QUIC inspection must forward datagrams byte-for-byte"
+        );
+
+        let stats = relay.stream_stats("s-quic-off").expect("stats");
+        assert_eq!(stats.received_packets, 1);
+        assert_eq!(stats.forwarded_packets, 1);
+        assert_eq!(stats.dropped_packets, 0);
+        assert_eq!(stats.validation_errors, 0);
+
+        let snap = relay.event_buffer().snapshot();
+        assert!(
+            !snap
+                .events
+                .iter()
+                .any(|e| e.quic_packet_type.is_some() || e.quic_parse_status.is_some()),
+            "disabled QUIC stream must not emit QUIC diagnostic metadata"
         );
 
         relay.stop();
