@@ -8470,6 +8470,20 @@ instances:
             .reason
             .as_deref()
             .is_some_and(|r| r.contains("connection ID filter")));
+        assert_eq!(drop_ev.quic_packet_type, Some(QuicPacketType::Initial));
+        assert_eq!(drop_ev.quic_dcid.as_deref(), Some("0102030405060708"));
+        assert_eq!(drop_ev.quic_parse_status, Some(QuicParseStatus::Valid));
+
+        // Verify a matching DCID packet is forwarded unmodified
+        let matching_pkt = build_test_quic_initial_packet(
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            &[0xaa, 0xbb, 0xcc, 0xdd],
+        );
+        sender
+            .send_to(&matching_pkt, ingress_addr)
+            .expect("send matching");
+        let (n, _) = sink.recv_from(&mut buf).expect("recv matching");
+        assert_eq!(&buf[..n], matching_pkt.as_slice());
 
         relay.stop();
     }
