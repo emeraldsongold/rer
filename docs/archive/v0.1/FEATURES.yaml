@@ -1,0 +1,1540 @@
+# RER roadmap: structured source of truth (schema v1).
+#
+# Converted from docs/SPEC.md §20 (implementation sequence). Acceptance criteria
+# are drawn from the sections listed in each item's spec_refs plus the §21
+# definition of done. ROADMAP.md is generated from this file; do not edit it
+# by hand.
+#
+# Owner controls (`autonomy`): ready-auto | investigate-only |
+# needs-design-approval | needs-impl-approval | blocked | deferred | no-auto.
+# A status here is only ever advanced with linked evidence (merged PR + CI run);
+# a roadmap entry existing does not mean the feature exists (§18).
+schema_version: 1
+project: rer
+items:
+  - id: RER-F-001
+    order: 1
+    phase: Foundation
+    title: Repository bootstrap, project policy, architecture, CI and license confirmation
+    type: infra
+    priority: P1
+    risk: low
+    autonomy: ready-auto
+    approvals_required: [license]
+    spec_refs: ["§1", "§3", "§18", "§19", "§22"]
+    test_profile: fast
+    acceptance:
+      - A Cargo workspace builds in GitHub Actions on hosted Linux runners; no local compilation is required.
+      - CI runs cargo fmt --check, cargo check, cargo clippy --all-targets --all-features -- -D warnings and cargo test on every push and pull request.
+      - README.md, AGENTS.md, ARCHITECTURE.md, DECISIONS.md, KNOWN_ISSUES.md, PLATFORM_SUPPORT.md, CONTRIBUTING.md, SECURITY.md and CHANGELOG.md exist and describe only implemented behavior.
+      - The owner's confirmation of Apache-2.0 is recorded before LICENSE and NOTICE are finalized.
+      - Dependency license and advisory checks run in CI with free tooling.
+      - CI caches are keyed on Cargo.lock and the toolchain version.
+    notes: The repository already contains a GitHub-generated Apache-2.0 LICENSE; it is not treated as confirmed until the owner approves (§3).
+
+  - id: RER-F-002
+    order: 2
+    phase: Foundation
+    title: Configuration model and validation
+    priority: P1
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-001]
+    spec_refs: ["§7", "§17"]
+    test_profile: standard
+    acceptance:
+      - A documented YAML configuration format exists with example configurations.
+      - rer validate reports each invalid field with its path and reason and exits non-zero on failure.
+      - Unknown fields, conflicting settings and duplicate instance or stream identities are rejected.
+      - Validation output is available as JSON for automation.
+      - Effective-configuration output never prints secret values.
+      - A configuration schema is maintained and checked in CI.
+    notes: "A file whose path contains 'secret' or 'credential' is accepted only as .rs or .md. CI workflow files are owner-controlled: cover the schema with a cargo test that validates every example against it, and list the CI wiring itself under unmet_criteria."
+
+  - id: RER-F-003
+    order: 3
+    phase: Core relay
+    title: Basic UDP relay with unit and integration tests
+    priority: P1
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-002]
+    spec_refs: ["§5", "§17"]
+    test_profile: standard
+    acceptance:
+      - UDP-to-UDP forwarding preserves datagram boundaries and payload bytes, verified by loopback integration tests.
+      - All queues are bounded; the overload drop policy is documented and every drop is counted, never silent.
+      - Unavailable destinations and socket errors are counted and reported without stopping the relay.
+      - Graceful startup and shutdown on SIGINT and SIGTERM is tested.
+      - rer run only starts from a configuration that passes validation.
+
+  - id: RER-F-004
+    order: 4
+    phase: Core relay
+    title: Initial traffic generator and simulation harness
+    type: test
+    priority: P1
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-003]
+    spec_refs: ["§13"]
+    test_profile: standard
+    acceptance:
+      - The generator emits packets with unique IDs and sequence numbers and configurable size, rate, burst, duration and seed.
+      - The same seed reproduces the same packet stream.
+      - A receiver verifies expected counts and payload hashes and reports loss, duplication and reordering as JSON.
+      - The harness runs unprivileged in ordinary CI.
+
+  - id: RER-F-005
+    order: 5
+    phase: Core relay
+    title: TCP relay and the four UDP/TCP conversion combinations
+    priority: P1
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-003, RER-F-004]
+    spec_refs: ["§5", "§13"]
+    test_profile: standard
+    acceptance:
+      - UDP-to-UDP, UDP-to-TCP, TCP-to-UDP and TCP-to-TCP each have harness-driven integration tests.
+      - Framing between TCP byte streams and UDP datagrams is explicit, documented and tested.
+      - TCP connection lifecycle, reconnect with backoff and timeouts are tested against destination outages.
+      - Backpressure from slow TCP readers is bounded and counted.
+
+  - id: RER-F-006
+    order: 6
+    phase: Core relay
+    title: Logical interfaces, paired directional streams, multiple streams and fan-out
+    priority: P2
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-005]
+    spec_refs: ["§5", "§6"]
+    test_profile: standard
+    acceptance:
+      - Logical interfaces with one or two directional streams are expressed in YAML and shown in CLI output.
+      - Each direction has independent counters, endpoints, errors and routing.
+      - Fan-out is tested, including one destination failing while the others continue.
+      - Pairing is documented as configuration context, not packet correlation.
+      - Multiple simultaneous interfaces run in one instance under test.
+
+  - id: RER-F-007
+    order: 7
+    phase: Diagnostics
+    title: Management API and CLI status, health and counters
+    priority: P2
+    risk: high
+    autonomy: needs-design-approval
+    approvals_required: [design]
+    depends_on: [RER-F-002, RER-F-003]
+    spec_refs: ["§7", "§9", "§17"]
+    test_profile: full
+    acceptance:
+      - The owner approves a design for the versioned JSON management API, its transports and authentication before implementation.
+      - Local Unix-domain-socket management works by default; remote management is off by default and authenticated and encrypted when enabled.
+      - A management-plane failure cannot stop the data plane (tested).
+      - rer status, rer streams and rer metrics report health, version, stream state and counters, with JSON output.
+      - Read-only operations are separated from behavior-changing ones; no operation executes shell commands or arbitrary code.
+
+  - id: RER-F-008
+    order: 8
+    phase: Diagnostics
+    title: Structured diagnostic events and production, debug and test modes
+    priority: P2
+    risk: medium
+    autonomy: deferred
+    notes: >-
+      Superseded by RER-F-026, RER-F-027 and RER-F-028 (2026-10-14). Four attempts at the whole task all timed out at the 60
+      minute limit; the criteria below are now spread over those three smaller tasks. Nothing depends on this item any more.
+    depends_on: [RER-F-007]
+    spec_refs: ["§8", "§10"]
+    test_profile: standard
+    acceptance:
+      - Production mode emits no per-packet logs or payload contents by default and always reports failures and health transitions.
+      - Debug mode emits per-packet receive, classify, route and send events with stream IDs, timestamps, endpoints and lengths.
+      - Test mode collects events for a bounded run with correlation IDs and reverts after its configured expiry.
+      - Event buffers and rates are bounded, and dropped diagnostic events are counted and reported.
+      - Events distinguish received, accepted, routed or queued, send attempted and send succeeded (§8 stages 2-6).
+      - Emitting diagnostics never blocks the forwarding path (tested under load).
+
+  - id: RER-F-009
+    order: 9
+    phase: Diagnostics
+    title: Sequence tracking and packet inspection
+    priority: P2
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-027]
+    spec_refs: ["§8"]
+    test_profile: standard
+    acceptance:
+      - Sequence extraction is configurable (offset, width, byte order) and off by default.
+      - Gaps, duplicates, out-of-order packets and rollover are detected and counted in harness tests.
+      - Hex and ASCII previews are opt-in and length-bounded.
+      - rer inspect shows per-stream sequence state as text and JSON.
+
+  - id: RER-F-010
+    order: 10
+    phase: Diagnostics
+    title: Multi-instance topology simulation and distributed test correlation
+    type: test
+    priority: P2
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-004, RER-F-006, RER-F-007, RER-F-028]
+    spec_refs: ["§11", "§13"]
+    test_profile: full
+    acceptance:
+      - Multi-relay chains run in CI with deterministic seeds.
+      - Each test run has a unique ID, and per-hop observations are collected and correlated.
+      - The first point of divergence (gap, duplicate or mismatch) is identified.
+      - An unreachable relay yields incomplete or unknown, never pass.
+      - Local send success is never reported as downstream delivery.
+
+  - id: RER-F-011
+    order: 11
+    phase: Diagnostics
+    title: Capture import, controlled replay and destination-side verification
+    priority: P2
+    risk: high
+    autonomy: needs-design-approval
+    approvals_required: [design]
+    depends_on: [RER-F-004, RER-F-028]
+    spec_refs: ["§12", "§17"]
+    test_profile: full
+    acceptance:
+      - A documented initial subset of PCAP/PCAPNG link types is supported; unsupported or malformed input is rejected safely, with fuzz or regression tests.
+      - Interface-level replay supports original timing, scaled speed and maximum rate, with stream, endpoint and time-range filters.
+      - Replay requires an explicit destination and refuses non-test endpoints by default.
+      - Replay reports selected, attempted, injected and failed packet counts as JSON.
+      - Raw captures are never committed; test fixtures are synthetic or sanitized.
+
+  - id: RER-F-012
+    order: 12
+    phase: Diagnostics
+    title: Prometheus/OpenMetrics metrics
+    priority: P2
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-007]
+    spec_refs: ["§15"]
+    test_profile: standard
+    acceptance:
+      - Per-stream counters, drops, queue depth and errors are exposed in OpenMetrics format.
+      - The metrics endpoint is optional, bound to loopback by default, and never required for forwarding.
+      - Metric names and labels are documented and checked against a parser in tests.
+
+  - id: RER-F-013
+    order: 13
+    phase: Deployment
+    title: Docker image and Docker Compose deployment
+    type: packaging
+    priority: P2
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-003]
+    spec_refs: ["§16", "§17"]
+    test_profile: full
+    acceptance:
+      - Multi-arch (amd64 and arm64) images build in CI, run as non-root with no added capabilities, and ship no shell or package manager in the runtime image.
+      - The health check exercises real application health.
+      - Graceful shutdown on SIGTERM is tested in CI.
+      - Single-instance and relay-chain Compose examples pass docker compose config and a CI smoke test with test traffic.
+      - An SBOM and an image vulnerability scan are produced with free tooling.
+      - Image version metadata matches the binary version.
+
+  - id: RER-F-014
+    order: 14
+    phase: Deployment
+    title: Helm chart and Kubernetes deployment tests
+    type: packaging
+    priority: P3
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-013]
+    spec_refs: ["§16"]
+    test_profile: full
+    acceptance:
+      - helm lint, helm template and values-schema validation pass in CI.
+      - The chart sets a non-root security context, probes and resources, and configurable services and ports.
+      - A smoke deployment runs on free CI Kubernetes (for example kind) where feasible; otherwise the limitation is documented.
+      - The documentation states that scaling replicas does not preserve UDP/TCP routing semantics automatically.
+
+  - id: RER-F-015
+    order: 15
+    phase: Deployment
+    title: .deb, .rpm and standalone binary packaging
+    type: packaging
+    priority: P2
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-003]
+    spec_refs: ["§4", "§16"]
+    test_profile: full
+    acceptance:
+      - Linux x86-64 and ARM64 binaries are built in CI with checksums and version metadata.
+      - The .deb and .rpm packages install the binary, docs, example configuration under /etc/rer/ and a systemd unit that is not enabled or started automatically.
+      - Clean install, upgrade (configuration preserved) and uninstall (no silent data loss) are smoke-tested in containers.
+
+  - id: RER-F-016
+    order: 16
+    phase: Protocols
+    title: CCSDS parsing module where justified
+    priority: P3
+    risk: medium
+    autonomy: investigate-only
+    depends_on: [RER-F-009]
+    spec_refs: ["§14"]
+    test_profile: standard
+    acceptance:
+      - The owner approves a written justification and supported-subset proposal (primary header APID, sequence and length) before implementation.
+      - Header and length validation rejects malformed packets safely.
+      - The documentation states the exact supported subset and claims no full CCSDS compatibility.
+
+  - id: RER-F-017
+    order: 17
+    phase: Hardening
+    title: Long-duration, adversarial, fault-injection and performance testing
+    type: performance
+    priority: P3
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-010]
+    spec_refs: ["§13", "§17", "§21"]
+    test_profile: stress
+    acceptance:
+      - Benchmark definitions are repeatable, with recorded baselines labelled by environment.
+      - Fault-injection scenarios (loss, delay, jitter, reorder, disconnect, slow reader, saturation, restart) run outside the unprivileged suite.
+      - Long-duration runs report memory and queue stability.
+      - No performance claim is made without measured before-and-after data.
+
+  - id: RER-F-018
+    order: 18
+    phase: Hardening
+    title: Legacy OS compatibility experiments and documented results
+    type: test
+    priority: P3
+    risk: low
+    autonomy: ready-auto
+    depends_on: [RER-F-015]
+    spec_refs: ["§4"]
+    test_profile: full
+    acceptance:
+      - The packaged artifacts are tested in clean Debian 10, Ubuntu 20.04 and RHEL 7-compatible containers where images are available.
+      - Results and limitations are recorded in PLATFORM_SUPPORT.md; a successful compile alone is never claimed as support.
+
+  - id: RER-F-019
+    order: 19
+    phase: Protocols
+    title: BPv7 research and integration proposal
+    type: research
+    priority: P3
+    risk: medium
+    autonomy: investigate-only
+    depends_on: [RER-F-006, RER-F-028, RER-F-010]
+    spec_refs: ["§14"]
+    test_profile: fast
+    acceptance:
+      - A survey of the BPv7 standard and existing DTN implementations, including their licenses.
+      - An integration proposal (bundle inspection, endpoint identifiers, metadata, diagnostics) reviewed by the owner.
+      - No Bundle Protocol support is claimed.
+
+  - id: RER-F-020
+    order: 20
+    phase: Protocols
+    title: LTP research and integration proposal
+    type: research
+    priority: P3
+    risk: medium
+    autonomy: investigate-only
+    depends_on: [RER-F-006, RER-F-028, RER-F-010]
+    spec_refs: ["§14"]
+    test_profile: fast
+    acceptance:
+      - A survey of LTP session, timer, report and retransmission requirements and of existing implementations.
+      - A design proposal for integration reviewed by the owner.
+      - No LTP support is claimed.
+
+  - id: RER-F-021
+    order: 21
+    phase: Release
+    title: Release hardening, security review, documentation and reproducible release process
+    type: release
+    priority: P3
+    risk: high
+    autonomy: no-auto
+    approvals_required: [release]
+    depends_on: [RER-F-012, RER-F-013, RER-F-014, RER-F-015, RER-F-016, RER-F-017, RER-F-018, RER-F-023, RER-F-024]
+    spec_refs: ["§16", "§17", "§19", "§21"]
+    test_profile: full
+    acceptance:
+      - A tag-driven release workflow validates the binaries, packages, image, Compose examples and Helm chart for one version.
+      - A security review and dependency audit are completed, with findings recorded.
+      - Documentation matches actual behavior.
+      - Publishing a release requires the owner's approval.
+
+  - id: RER-F-022
+    order: 22
+    phase: Core relay
+    title: Strict validation of IP addresses, hostnames and ports in endpoint configuration
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: ready-auto
+    depends_on: [RER-F-002]
+    spec_refs: ["§5", "§7", "§17"]
+    test_profile: standard
+    notes: Hardens the endpoint check from RER-F-002, which today validates the port but not the host. Syntax only; IPv6 behaviour at run time belongs to RER-F-023 and zone handling to RER-F-024.
+    acceptance:
+      - An endpoint address is `host:port` where host is an IPv4 literal, a bracketed IPv6 literal such as `[::1]` or a syntactically valid hostname; anything else is rejected by `rer validate` with the field path and a reason.
+      - A bracketed IPv6 literal may carry a zone identifier such as `[fe80::1%eth0]` or `[fe80::1%2]`; an empty zone, a zone containing whitespace or control characters, or a zone longer than 15 bytes is rejected.
+      - A port must be an integer from 1 to 65535; 0, negative, above 65535, empty and non-numeric ports are each rejected with their own message.
+      - Malformed addresses are rejected before any socket call, including `999.1.1.1:80`, `1.2.3:80`, `[::1:80`, the unbracketed `::1:80`, hosts containing spaces or control characters, hostnames longer than 253 bytes, labels longer than 63 bytes and labels starting or ending with `-`.
+      - Unix-domain-socket paths keep their current handling and are not run through host validation.
+      - Validation is offline and deterministic, so it performs no name lookup and no interface lookup.
+      - Each accepted and rejected class above has a table-driven unit test, and `rer run` refuses to start on every rejected class.
+
+  - id: RER-F-023
+    order: 23
+    phase: Core relay
+    title: IPv6 support for relay endpoints
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-005, RER-F-022]
+    spec_refs: ["§5", "§13", "§17"]
+    test_profile: standard
+    notes: The UDP sender already keeps an IPv6 socket, but IPv6 listeners, TCP and tests do not exist and nothing documents it. The agent sandbox has no IPv6 loopback (`::1` cannot be bound, measured 2026-10-12), so IPv6 integration tests cannot run there and CI is the evidence; write them to skip with a visible reason when `::1` is unavailable and do not weaken them to pass. Adding the `socket2` crate is approved by the owner; deny.toml is owner controlled and must not be edited.
+    acceptance:
+      - Source and destination endpoints accept bracketed IPv6 literals (`[::1]:5000`) for UDP and TCP in all four transport combinations, and IPv4-only configurations behave exactly as before.
+      - Loopback integration tests forward IPv4 to IPv6 and IPv6 to IPv4, and fan out to destinations of mixed families, with payload bytes and datagram boundaries preserved.
+      - IPv6 listeners set IPV6_V6ONLY explicitly, so `[::]` accepts IPv6 only and `0.0.0.0` accepts IPv4 only on every platform; dual-stack is two explicit endpoints, and a test proves an IPv4 client cannot reach an `[::]` listener.
+      - Socket options are set through the `socket2` crate, added as a workspace dependency with a pinned version requirement and a committed Cargo.lock; it passes `cargo deny` without any change to deny.toml, and if that is not possible the agent stops and reports it as an unmet criterion.
+      - A hostname that resolves to both families uses a documented selection rule, and an unresolvable or unreachable destination is counted and reported without stopping the other destinations.
+      - Where IPv6 loopback is unavailable the integration tests skip with a visible reason; they never pass silently.
+      - Diagnostic output and the management API show IPv6 endpoints in bracketed form.
+      - PLATFORM_SUPPORT.md and the configuration documentation state exactly what IPv6 support is tested; nothing further is claimed.
+
+  - id: RER-F-024
+    order: 24
+    phase: Core relay
+    title: Scoped IPv6 addresses with zone identifiers
+    type: feature
+    priority: P3
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-023]
+    spec_refs: ["§5", "§17"]
+    test_profile: standard
+    notes: Split from RER-F-023 so each task stays small enough for one attempt. The `libc` crate is already a dependency, and `unsafe` is already used in signals.rs, so `libc::if_nametoindex` is acceptable. The agent sandbox has no IPv6 loopback, so the integration test is CI evidence only.
+    acceptance:
+      - Zone identifiers in `[fe80::1%eth0]:5000` and the numeric form `[fe80::1%2]:5000` work for UDP and TCP sources and destinations, with an interface name resolved to its index and applied as the scope id of the socket address.
+      - An unknown interface name is reported with the configuration path and the name, at startup for a source and as a counted destination error for a destination, and never as a silent failure.
+      - A zone on an address that does not need one is passed to the operating system and any refusal is reported, not hidden.
+      - Parsing and formatting round-trip the zone, and diagnostic output and the management API show it unchanged.
+      - Unit tests cover parsing, formatting and error cases offline, and a loopback integration test exercises a scoped address where the platform allows it and skips with a visible reason otherwise.
+      - PLATFORM_SUPPORT.md states what scoped-address behaviour is tested and that link-local addresses on real network interfaces are not covered by CI.
+
+  - id: RER-F-025
+    order: 25
+    phase: Core relay
+    title: Traffic receiver counts unique packets, so duplicated packets no longer hide the last originals
+    type: test
+    priority: P2
+    risk: low
+    autonomy: ready-auto
+    depends_on: [RER-F-004]
+    spec_refs: ["§13"]
+    test_profile: standard
+    notes: >-
+      Found by the first pipeline simulation on 2026-10-13 (main at ced935e). With 10% duplication the harness reported
+      95 lost packets (sequences 905 to 999) although the relay had forwarded all 1000. Cause in crates/rer/src/sim/receiver.rs
+      — listen_udp and listen_tcp stop reading when total_received reaches expected_count, and total_received counts
+      duplicate copies, so the receiver quits after 905 originals and 95 copies. Fix the stop condition only. The relay is not
+      at fault. Keep received_count as the number of datagrams read, keep the idle timeout, and keep the current meaning of
+      pass (duplicates still make it false). The unit tests must not depend on timing.
+    acceptance:
+      - The UDP receiver and the TCP receiver finish when every expected sequence number has been seen once, or when the idle timeout elapses, never because the number of datagrams read reached expected_count.
+      - A stream of expected_count originals interleaved with duplicate copies, with the copies arriving before the last originals, reports lost_count 0, unique_received_count equal to expected_count and duplicate_count equal to the copies read before the last original.
+      - A stream with a genuinely missing sequence still reports it in lost_sequences and still ends at the idle timeout.
+      - The harness duplicate scenario (duplication rate 10%, 1000 packets, fixed seed) reports lost_count 0 and a duplicate_count above 0, and a test asserts both.
+      - The report fields and the meaning of pass are unchanged for streams without duplicates, shown by the existing receiver tests passing unmodified.
+      - CHANGELOG.md records the fix and KNOWN_ISSUES.md lists no loss-accounting caveat that this removes.
+
+  - id: RER-F-026
+    order: 26
+    phase: Diagnostics
+    title: Diagnostic event model with a bounded, non-blocking event buffer
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-007]
+    spec_refs: ["§8", "§10"]
+    test_profile: standard
+    notes: >-
+      First of three slices that replace RER-F-008 (RER-F-026, RER-F-027, RER-F-028). A self-contained library module with unit
+      tests and no change to the relay, the CLI or the management API. Add crates/rer/src/diagnostics.rs and export it from
+      lib.rs. Tests must not sleep or read the wall clock: inject the clock. Build with CARGO_PROFILE_DEV_DEBUG=0 and
+      CARGO_INCREMENTAL=0, and run the workspace tests once.
+    acceptance:
+      - A new module crates/rer/src/diagnostics.rs defines a serializable event carrying a monotonic timestamp, a wall-clock timestamp, the stream ID, a stage, an optional source and destination endpoint, the transport, the payload length, an optional correlation ID and an optional reason. The event type has no field that can hold payload bytes.
+      - The stage enum names the received, accepted, routed-or-queued, send-attempted and send-succeeded stages of §8 (stages 2 to 6) and also dropped, failure and health-transition events, and serializes to stable snake_case strings that a test pins.
+      - The event buffer has a configured capacity. When it is full the oldest event is overwritten and a dropped-event counter increases. A snapshot returns the events in arrival order together with the dropped count.
+      - Emitting never blocks. When another thread holds the buffer, the emit call returns at once, the event is counted as dropped, and a test shows this with a thread that holds the buffer.
+      - A per-second rate limit with an injected clock counts the events it rejects as dropped, and a test crosses a second boundary without sleeping.
+      - Existing tests pass unmodified, no other module changes behaviour, and CHANGELOG.md records the new module.
+
+  - id: RER-F-027
+    order: 27
+    phase: Diagnostics
+    title: Production and debug modes emit diagnostic events from the forwarding path
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-026]
+    spec_refs: ["§8", "§10"]
+    test_profile: standard
+    notes: >-
+      Second slice of the RER-F-008 split. Use the event buffer from RER-F-026 and the existing OperationalMode (production,
+      debug, test). Test mode is RER-F-028: here it behaves like debug. The relay already prints failures with eprintln in
+      crates/rer/src/relay.rs and management.rs: keep those lines (production must still report failures) and add the
+      matching events beside them. Do not change the forwarding logic itself.
+    acceptance:
+      - In debug mode the stream runner emits one event per packet for each of the received, accepted, routed-or-queued, send-attempted and send-succeeded stages, with the stream ID, endpoints, transport and payload length.
+      - In production mode no per-packet event and no per-packet log line is produced, and a test asserts the buffer holds none after traffic has been forwarded.
+      - In every mode a destination error, socket error, queue drop and stream health transition produces an event with a reason, and the existing stderr lines are unchanged.
+      - No event or log line contains payload bytes, shown by a test that forwards a distinctive payload and searches the serialized events for it.
+      - Diagnostics never block forwarding, shown by a test that forwards a flood of packets through a buffer of capacity 8, delivers every packet, and reports a dropped-event count above zero.
+      - Existing relay and management tests pass unmodified, and KNOWN_ISSUES.md no longer lists packet diagnostics as missing for the stages implemented here.
+
+  - id: RER-F-028
+    order: 28
+    phase: Diagnostics
+    title: Test mode with correlation IDs, and recent events through the management API
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: ready-auto
+    depends_on: [RER-F-027]
+    spec_refs: ["§9", "§10"]
+    test_profile: standard
+    notes: >-
+      Third slice of the RER-F-008 split. Mode and expiry come from configuration; changing the mode at runtime is out of
+      scope. Add the read-only operation beside the existing ones in management.rs and classify it as read-only like the
+      other status operations. Leave the "rer diagnose is not yet implemented" message alone. If a criterion cannot be met,
+      report it as unmet rather than weakening the test.
+    acceptance:
+      - Test mode records events for a bounded run, and every event of the run carries the run's correlation ID taken from configuration.
+      - A test-mode run ends at its configured expiry and the instance returns to the diagnostic level it had before, shown with an injected clock and no sleeping.
+      - A run is bounded in events and in duration, both with documented maximums, and a run that reaches a bound ends and records why.
+      - The management API has a read-only operation that returns the most recent events (a bounded limit, newest last), the dropped-event count and the current mode with its expiry.
+      - The new operation appears in the operation classification as read-only, and a test shows an unauthorized caller is refused as for the other operations.
+      - Existing management tests pass unmodified, and docs and KNOWN_ISSUES.md describe the three modes as implemented.
+
+  - id: RER-F-029
+    order: 29
+    title: Document CLI commands and options in configuration guide
+    type: docs
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-009]
+    spec_refs: [§7]
+    test_profile: standard
+    notes: 'Document the CLI Relevant code: docs/SPEC.md, docs/CONFIGURATION.md, crates/rer/src/cli.rs.'
+    acceptance:
+      - In docs/CONFIGURATION.md, Section 8 documents rer health with options --socket, --timeout and --json, describing its exit code 0 on healthy status and non-zero exit code on unhealthy status or connection failure.
+      - In docs/CONFIGURATION.md, Section 8 documents rer inspect with options --config, --format, --json, --effective, --socket, --endpoint, --auth-token and --timeout, describing effective configuration output and sequence tracking inspection reports.
+      - In docs/CONFIGURATION.md, Section 8 documents rer test and subcommands harness, generate and receive with options --count, --size, --rate, --burst, --duration, --seed, --loss-rate, --duplicate-rate, --reorder-rate, --json, --target and --bind.
+      - In docs/CONFIGURATION.md, Section 8 documents options --health-socket and --metrics-endpoint for rer run, and environment variables RER_MGMT_SOCKET and RER_HEALTH_SOCKET for management socket overrides.
+      - In docs/CONFIGURATION.md, Section 8 documents commands rer version, rer diagnose, rer capture and rer replay, noting that rer version prints binary version information and exits with status 0 while rer diagnose, rer capture and rer replay exit with status 1 as planned roadmap features.
+      - In README.md, the CLI summary in the Current Status section lists commands rer validate, rer inspect, rer run, rer test, rer status, rer health, rer streams, rer metrics and rer version.
+
+  - id: RER-F-030
+    order: 30
+    title: Implement rer diagnose CLI command for management diagnostic events
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-028]
+    spec_refs: [§7, §8, §9, §10, §20]
+    test_profile: standard
+    notes: 'Find gaps between SPEC §20 and the shipped CLI Relevant code: docs/SPEC.md, crates/rer/src/cli.rs, crates/rer/src/management.rs.'
+    acceptance:
+      - Running rer diagnose with option --socket pointing to an active relay management socket outputs the current operational mode, dropped event count, and recorded diagnostic events in arrival order, exiting with status 0.
+      - Running rer diagnose with options --socket and --json outputs a valid JSON object matching DiagnosticEventsReport containing mode, dropped_count, and events, exiting with status 0.
+      - Running rer diagnose with option --limit and a value of 2 returns at most 2 diagnostic events, with the newest event ordered last.
+      - Running rer diagnose against a running test-mode relay outputs the configured correlation ID and expiry seconds.
+      - Running rer diagnose with option --socket pointing to a nonexistent socket path prints an error to stderr and exits with status 1.
+
+  - id: RER-F-031
+    order: 31
+    title: In-tree CCSDS primary header parser and per-APID sequence tracker
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-016]
+    spec_refs: [§14, §5, §8]
+    test_profile: standard
+    notes: 'Part 1 of 3 of one request. Implement the CCSDS Space Packet support proposed in docs/proposals/RER-F-016.md, with these owner decisions. 1) In-tree, zero-dependency primary header parser (header parsing, validation, APID extraction, per-APID sequence tracking), kept extensible so a crate such as spacepackets can be added later. 2) An optional ccsds subsection under StreamConfig (stream.ccsds), separate from generic sequence tracking; existing configs behave exactly as before when it is off; a config that enables both ccsds sequence tracking and generic sequence tracking is rejected. 3) CCSDS length-based framing (C + 7 bytes) as an explicit alternative to RER''s four-byte length prefix for TCP, which stays the default; it must handle fragmented reads, several packets in one read, bounded buffering, invalid lengths and packet boundaries. 4) On a validation failure, drop the packet by default and emit a structured diagnostic event; add an opt-in passthrough_on_error option that forwards the original bytes unchanged and records the failure. Sequence gaps, duplicates and out-of-order packets produce diagnostics and never cause drops. Keep parsing, validation and TCP framing separate concerns; UDP datagrams and TCP streams need different boundary handling. Everything is opt-in, with tests for malformed headers, packet boundaries, sequence tracking and backward compatibility. Order: parser first, then stream integration, then TCP framing as its own step. Relevant code: docs/SPEC.md, docs/proposals/RER-F-016.md, crates/rer/src/config.rs.'
+    acceptance:
+      - crates/rer/src/ccsds.rs defines parse_ccsds_primary_header returning a parsed CcsdsPrimaryHeader with the 3-bit version, 1-bit packet type, 1-bit secondary header flag, 11-bit APID, 2-bit sequence flags, 14-bit sequence count, and total packet length calculated as packet data length plus 7 bytes.
+      - parse_ccsds_primary_header on a buffer shorter than 6 bytes returns CcsdsParseError::TruncatedHeader.
+      - parse_ccsds_primary_header on a header whose 3-bit packet version is non-zero returns CcsdsParseError::InvalidVersion.
+      - parse_ccsds_primary_header on a buffer whose byte length is less than declared packet data length plus 7 bytes returns CcsdsParseError::LengthMismatch.
+      - CcsdsSequenceTracker maintains sequence counts modulo 16384 independently for two distinct APIDs, detecting sequence gaps and duplicates on one APID without altering continuity state for the other APID.
+      - CcsdsSequenceTracker configured with idle packet filtering ignores packets with APID 2047 and records no sequence continuity gaps for that APID.
+
+  - id: RER-F-032
+    order: 32
+    title: CCSDS stream configuration and relay forwarding integration
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-031]
+    spec_refs: [§14, §5, §8]
+    test_profile: standard
+    notes: 'Part 2 of 3 of one request. Implement the CCSDS Space Packet support proposed in docs/proposals/RER-F-016.md, with these owner decisions. 1) In-tree, zero-dependency primary header parser (header parsing, validation, APID extraction, per-APID sequence tracking), kept extensible so a crate such as spacepackets can be added later. 2) An optional ccsds subsection under StreamConfig (stream.ccsds), separate from generic sequence tracking; existing configs behave exactly as before when it is off; a config that enables both ccsds sequence tracking and generic sequence tracking is rejected. 3) CCSDS length-based framing (C + 7 bytes) as an explicit alternative to RER''s four-byte length prefix for TCP, which stays the default; it must handle fragmented reads, several packets in one read, bounded buffering, invalid lengths and packet boundaries. 4) On a validation failure, drop the packet by default and emit a structured diagnostic event; add an opt-in passthrough_on_error option that forwards the original bytes unchanged and records the failure. Sequence gaps, duplicates and out-of-order packets produce diagnostics and never cause drops. Keep parsing, validation and TCP framing separate concerns; UDP datagrams and TCP streams need different boundary handling. Everything is opt-in, with tests for malformed headers, packet boundaries, sequence tracking and backward compatibility. Order: parser first, then stream integration, then TCP framing as its own step. Relevant code: docs/SPEC.md, docs/proposals/RER-F-016.md, crates/rer/src/config.rs.'
+    acceptance:
+      - StreamConfig accepts an optional ccsds configuration subsection, and configurations without ccsds forward packets identically to previous behavior.
+      - rer validate rejects any configuration where both ccsds sequence tracking and generic sequence tracking are enabled with a validation error identifying conflicting sequence tracking.
+      - When ccsds is enabled on a UDP stream, incoming datagrams with invalid version or truncated length are dropped by default, incrementing dropped packet counters and emitting a DiagnosticStage::Dropped diagnostic event.
+      - When ccsds has option passthrough_on_error set to true, datagrams failing CCSDS validation are forwarded unchanged to the destination while emitting a diagnostic failure event and recording the error.
+      - In a UDP stream with ccsds sequence tracking enabled, sequence gaps, duplicates, and out-of-order packets emit diagnostic events and are forwarded without dropping packets.
+
+  - id: RER-F-033
+    order: 33
+    title: CCSDS length-based framing for TCP streams
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-032]
+    spec_refs: [§14, §5, §8]
+    test_profile: standard
+    notes: 'Part 3 of 3 of one request. Implement the CCSDS Space Packet support proposed in docs/proposals/RER-F-016.md, with these owner decisions. 1) In-tree, zero-dependency primary header parser (header parsing, validation, APID extraction, per-APID sequence tracking), kept extensible so a crate such as spacepackets can be added later. 2) An optional ccsds subsection under StreamConfig (stream.ccsds), separate from generic sequence tracking; existing configs behave exactly as before when it is off; a config that enables both ccsds sequence tracking and generic sequence tracking is rejected. 3) CCSDS length-based framing (C + 7 bytes) as an explicit alternative to RER''s four-byte length prefix for TCP, which stays the default; it must handle fragmented reads, several packets in one read, bounded buffering, invalid lengths and packet boundaries. 4) On a validation failure, drop the packet by default and emit a structured diagnostic event; add an opt-in passthrough_on_error option that forwards the original bytes unchanged and records the failure. Sequence gaps, duplicates and out-of-order packets produce diagnostics and never cause drops. Keep parsing, validation and TCP framing separate concerns; UDP datagrams and TCP streams need different boundary handling. Everything is opt-in, with tests for malformed headers, packet boundaries, sequence tracking and backward compatibility. Order: parser first, then stream integration, then TCP framing as its own step. Relevant code: docs/SPEC.md, docs/proposals/RER-F-016.md, crates/rer/src/config.rs.'
+    acceptance:
+      - When TCP framing is configured with option framing set to ccsds, TCP ingress parses packet boundaries from the 6-byte CCSDS primary header data length field plus 7 bytes instead of the default 4-byte length prefix.
+      - A TCP stream configured with CCSDS framing reassembles packets arriving across fragmented reads delivering one byte at a time into complete individual Space Packets matching the sent payloads.
+      - A TCP stream configured with CCSDS framing receiving three concatenated Space Packets in a single read buffer separates and yields the three packets individually at their declared packet data length plus 7 byte boundaries.
+      - A TCP frame declaring a packet length exceeding the stream buffer limit causes the connection to reject the frame and increment dropped packet counters without crashing the relay.
+      - TCP endpoints without explicit framing configuration continue to use the default 4-byte length prefix, verified by existing TCP loopback integration tests passing unmodified.
+
+  - id: RER-F-035
+    order: 35
+    title: Create INSTALL guide for package and container deployments
+    type: docs
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-014, RER-F-015]
+    spec_refs: [§16]
+    test_profile: standard
+    notes: 'Create a new document called INSTALL. With instructions on how to install the software on the various systems. Explain and show how to do the apt, deb, portable, docker, docker-compose, and helm installs. Relevant code: README.md, PLATFORM_SUPPORT.md, deploy/docker/README.md.'
+    acceptance:
+      - In README.md, the Documentation Index section includes a link to INSTALL documenting installation procedures across supported deployment targets.
+      - In INSTALL, the portable standalone section documents extracting rer-&lt;version&gt;-linux-&lt;arch&gt;.tar.gz with tar -xzf and running bin/rer with configuration /etc/rer/rer.yaml and systemd unit systemd/rer.service.
+      - In INSTALL, the Docker section provides commands to run the container image ghcr.io/emeraldsongold/rer:0.1.0 with options --read-only, --cap-drop=ALL, and --security-opt no-new-privileges:true, mapping port 5000:5000/udp.
+      - In INSTALL, the Docker Compose section provides startup commands using docker compose -f deploy/compose/docker-compose.single.yml up -d for single instances and docker compose -f deploy/compose/docker-compose.relay-chain.yml up -d for relay chains.
+
+  - id: RER-F-036
+    order: 36
+    title: In-tree CBOR parser for BPv7 primary blocks
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-019]
+    spec_refs: [§14, §8]
+    test_profile: standard
+    notes: 'Part 1 of 3 of one request. Complete RER-F-019 with these decisions: 1. **Parser:** Use a lightweight, zero-dependency CBOR scanner for the BPv7 primary block. Keep it modular so an external crate such as ''bp7'' can be considered if future requirements expand. Enforce strict bounds checking and safe malformed-input handling. 2. **Configuration:** Add optional settings under ''stream.inspection.bpv7''. Inspection must be opt-in, preserve existing behavior when disabled, and enforce configurable limits on inspection size and extracted metadata. 3. **TCPCLv4:** Keep Phase 1 focused on transparent TCP/UDP relaying and passive BPv7 inspection. Defer TCPCLv4 session framing and negotiation to a future proposal with interoperability testing. 4. **Diagnostics:** Add a dedicated ''BundleInspection'' event in ''diagnostics.rs'' for structured bundle metadata and parse status. Ensure diagnostic handling is bounded and non-blocking. 5. **Milestone:** Approve changing the Phase 1 task in ''FEATURES.yaml'' from ''investigate-only'' to ''ready-auto'', subject to the defined scope and existing testing requirements. **Additional suggestions:** Inspection must never modify forwarded bytes or block relay workers. Distinguish malformed CBOR, valid non-BPv7 traffic, and valid BPv7 bundles. Test ''dtn:'' and ''ipn:'' EIDs, fragmentation metadata, CRC handling, truncated inputs, oversized values, and RFC 9171 reference vectors. Document that this is passive metadata inspection, not full BPv7 or TCPCLv4 support. Keep bundle storage, routing, BPSec verification, and convergence-layer implementation out of scope. Use established implementations such as ION or HDTN for integration testing where practical. Relevant code: crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, crates/rer/src/relay.rs.'
+    acceptance:
+      - In crates/rer/src/bpv7.rs, parsing a valid CBOR primary block matching RFC 9171 reference vectors extracts the bundle protocol version 7, destination endpoint identifier, source node identifier, creation timestamp, and lifetime.
+      - 'In crates/rer/src/bpv7.rs, parsing a primary block containing an ipn: scheme destination endpoint identifier and a dtn: scheme source node identifier returns both decoded URI strings.'
+      - In crates/rer/src/bpv7.rs, parsing an input buffer shorter than the declared CBOR item lengths or truncated before the primary block completes returns an error indicating truncated input.
+      - In crates/rer/src/bpv7.rs, parsing an RFC 9171 primary block with fragmentation flags set extracts the fragment offset and total application data unit length.
+      - In crates/rer/src/bpv7.rs, evaluating arbitrary non-CBOR payload bytes returns a status distinguishing malformed CBOR from valid BPv7 bundle headers without panicking.
+
+  - id: RER-F-037
+    order: 37
+    title: BPv7 inspection configuration and BundleInspection diagnostic event
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-036]
+    spec_refs: [§14, §8]
+    test_profile: standard
+    notes: 'Part 2 of 3 of one request. Complete RER-F-019 with these decisions: 1. **Parser:** Use a lightweight, zero-dependency CBOR scanner for the BPv7 primary block. Keep it modular so an external crate such as ''bp7'' can be considered if future requirements expand. Enforce strict bounds checking and safe malformed-input handling. 2. **Configuration:** Add optional settings under ''stream.inspection.bpv7''. Inspection must be opt-in, preserve existing behavior when disabled, and enforce configurable limits on inspection size and extracted metadata. 3. **TCPCLv4:** Keep Phase 1 focused on transparent TCP/UDP relaying and passive BPv7 inspection. Defer TCPCLv4 session framing and negotiation to a future proposal with interoperability testing. 4. **Diagnostics:** Add a dedicated ''BundleInspection'' event in ''diagnostics.rs'' for structured bundle metadata and parse status. Ensure diagnostic handling is bounded and non-blocking. 5. **Milestone:** Approve changing the Phase 1 task in ''FEATURES.yaml'' from ''investigate-only'' to ''ready-auto'', subject to the defined scope and existing testing requirements. **Additional suggestions:** Inspection must never modify forwarded bytes or block relay workers. Distinguish malformed CBOR, valid non-BPv7 traffic, and valid BPv7 bundles. Test ''dtn:'' and ''ipn:'' EIDs, fragmentation metadata, CRC handling, truncated inputs, oversized values, and RFC 9171 reference vectors. Document that this is passive metadata inspection, not full BPv7 or TCPCLv4 support. Keep bundle storage, routing, BPSec verification, and convergence-layer implementation out of scope. Use established implementations such as ION or HDTN for integration testing where practical. Relevant code: crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, crates/rer/src/relay.rs.'
+    acceptance:
+      - Deserializing a configuration YAML containing stream option inspection without option bpv7 defaults to None and preserves existing inspection behavior.
+      - Running rer validate on a configuration with option bpv7 and option max_inspect_bytes set to 0 returns a validation error reporting an invalid inspection size limit.
+      - In crates/rer/src/diagnostics.rs, creating a BundleInspection diagnostic event with endpoint identifiers, DTN timestamp, lifetime, and parse status serializes into JSON containing the structured bundle metadata.
+      - In crates/rer/src/diagnostics.rs, emitting a BundleInspection diagnostic event into a full DiagnosticBuffer drops the event without blocking or panicking.
+
+  - id: RER-F-038
+    order: 38
+    title: Passive BPv7 stream inspection and transparent relay forwarding
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-037]
+    spec_refs: [§14, §8]
+    test_profile: standard
+    notes: 'Part 3 of 3 of one request. Complete RER-F-019 with these decisions: 1. **Parser:** Use a lightweight, zero-dependency CBOR scanner for the BPv7 primary block. Keep it modular so an external crate such as ''bp7'' can be considered if future requirements expand. Enforce strict bounds checking and safe malformed-input handling. 2. **Configuration:** Add optional settings under ''stream.inspection.bpv7''. Inspection must be opt-in, preserve existing behavior when disabled, and enforce configurable limits on inspection size and extracted metadata. 3. **TCPCLv4:** Keep Phase 1 focused on transparent TCP/UDP relaying and passive BPv7 inspection. Defer TCPCLv4 session framing and negotiation to a future proposal with interoperability testing. 4. **Diagnostics:** Add a dedicated ''BundleInspection'' event in ''diagnostics.rs'' for structured bundle metadata and parse status. Ensure diagnostic handling is bounded and non-blocking. 5. **Milestone:** Approve changing the Phase 1 task in ''FEATURES.yaml'' from ''investigate-only'' to ''ready-auto'', subject to the defined scope and existing testing requirements. **Additional suggestions:** Inspection must never modify forwarded bytes or block relay workers. Distinguish malformed CBOR, valid non-BPv7 traffic, and valid BPv7 bundles. Test ''dtn:'' and ''ipn:'' EIDs, fragmentation metadata, CRC handling, truncated inputs, oversized values, and RFC 9171 reference vectors. Document that this is passive metadata inspection, not full BPv7 or TCPCLv4 support. Keep bundle storage, routing, BPSec verification, and convergence-layer implementation out of scope. Use established implementations such as ION or HDTN for integration testing where practical. Relevant code: crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, crates/rer/src/relay.rs.'
+    acceptance:
+      - In crates/rer/src/relay.rs, forwarding a UDP datagram containing a valid BPv7 bundle sends the exact datagram payload bytes unmodified to destination sockets.
+      - In crates/rer/src/relay.rs, forwarding a TCP stream containing a BPv7 bundle records a BundleInspection diagnostic event with extracted endpoint identifiers in the diagnostic buffer while forwarding the stream unmodified.
+      - When a relay stream receives malformed CBOR or non-BPv7 traffic, the relay forwards the payload unmodified and records a diagnostic event with a status indicating unparsed traffic without stalling the forwarding thread.
+      - In docs/CONFIGURATION.md, documentation for stream option inspection specifies that BPv7 support performs passive metadata inspection without bundle storage, routing, BPSec verification, or TCPCLv4 convergence layer framing.
+
+  - id: RER-F-034
+    order: 34
+    title: Separate CLI command documentation into dedicated USAGE guide
+    type: docs
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-029]
+    spec_refs: [§7]
+    test_profile: standard
+    notes: 'Seperate the CLI command out of the Configuration document and put them in a new Document called USAGE Relevant code: docs/CONFIGURATION.md, crates/rer/tests/cli_tests.rs, crates/rer/src/cli.rs.'
+    acceptance:
+      - 'In docs/CONFIGURATION.md, searching for ## 8. Relay Execution and Validation CLI Usage returns no matching lines.'
+      - In docs/CONFIGURATION.md, searching for command headings rer run, rer validate, rer inspect, rer health, rer status, rer streams, rer metrics, rer test, and rer version returns no matching lines.
+      - In crates/rer/tests/cli_tests.rs, test_cli_docs_acceptance_criteria reads the USAGE document and asserts that it contains commands rer run, rer validate, rer inspect, rer health, rer status, rer streams, rer metrics, rer test, and rer version.
+      - In crates/rer/tests/cli_tests.rs, test_cli_docs_acceptance_criteria asserts that docs/CONFIGURATION.md does not contain rer health, rer status, or rer test.
+      - In README.md, the documentation list references the USAGE document alongside docs/CONFIGURATION.md and docs/SPEC.md.
+
+  - id: RER-F-039
+    order: 39
+    title: In-tree SDNV and LTP segment header parser
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-020]
+    spec_refs: [§14, §8, §13]
+    test_profile: standard
+    notes: 'Part 1 of 4 of one request. "I approve RER-F-020, implement the proposal with the following decisions:\n\n1. **Configuration:** Nest LTP settings under ''stream.inspection.ltp''. Keep inspection opt-in and preserve existing behavior when disabled.\n\n2. **Parser:** Implement an in-tree, zero-dependency SDNV and LTP header parser. Consider ''licklider-core'' only if future requirements justify full report-claim parsing or stateful LTP functionality.\n\n3. **Detection:** Require explicit per-stream configuration rather than automatically enabling inspection based on UDP port 1113. Port-based detection may be offered later as an optional convenience, never as a substitute for explicit configuration.\n\n4. **Contact schedules:** Start with deterministic relative millisecond outage windows for the simulation harness. Design the interface so CCSDS/ION contact plans can be imported later without coupling the core simulator to a specific format.\n\n5. **Diagnostics:** Use a dedicated ''LtpInspection'' diagnostic event or variant, integrated with existing packet diagnostics. Keep events bounded and non-blocking, and never modify forwarded datagrams.\n\n**Additional recommendations:** Complete Phase 1 with strict bounds checking, malformed/truncated SDNV tests, RFC 5326 reference vectors, and tests proving byte-identical forwarding. Ensure inspection distinguishes invalid LTP from ordinary non-LTP traffic without interrupting relay operation. Make outage timing deterministic and define whether packets are dropped or buffered during outages; default to dropping unless buffering is explicitly configured.\n\nKeep LTP session management, retransmission, persistent storage, security extensions, and full protocol compliance out of scope. Use ION or ''licklider'' as external integration-test peers where practical.\n\nApprove Phase 1 for implementation once these decisions are incorporated into the proposal and acceptance criteria." Relevant code: crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, crates/rer/src/sim/channel.rs.'
+    acceptance:
+      - In crates/rer/src/ltp.rs, parsing a valid LTP data segment matching RFC 5326 reference vectors extracts version 0, segment type, session originator engine ID, session number, client service ID, offset, and length.
+      - In crates/rer/src/ltp.rs, parsing an LTP checkpoint segment extracts the checkpoint serial number and report serial number.
+      - In crates/rer/src/ltp.rs, decoding an SDNV value from an input buffer truncated before the continuation bit clears returns an error indicating truncated input.
+      - In crates/rer/src/ltp.rs, parsing a segment header with a non-zero LTP version returns an error distinguishing invalid version from valid LTP version 0.
+      - In crates/rer/src/ltp.rs, evaluating arbitrary non-LTP payload bytes returns a status distinguishing non-LTP traffic from valid LTP segments without panicking.
+
+  - id: RER-F-040
+    order: 40
+    title: LTP inspection configuration and LtpInspection diagnostic event
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-039]
+    spec_refs: [§14, §8, §13]
+    test_profile: standard
+    notes: 'Part 2 of 4 of one request. "I approve RER-F-020, implement the proposal with the following decisions:\n\n1. **Configuration:** Nest LTP settings under ''stream.inspection.ltp''. Keep inspection opt-in and preserve existing behavior when disabled.\n\n2. **Parser:** Implement an in-tree, zero-dependency SDNV and LTP header parser. Consider ''licklider-core'' only if future requirements justify full report-claim parsing or stateful LTP functionality.\n\n3. **Detection:** Require explicit per-stream configuration rather than automatically enabling inspection based on UDP port 1113. Port-based detection may be offered later as an optional convenience, never as a substitute for explicit configuration.\n\n4. **Contact schedules:** Start with deterministic relative millisecond outage windows for the simulation harness. Design the interface so CCSDS/ION contact plans can be imported later without coupling the core simulator to a specific format.\n\n5. **Diagnostics:** Use a dedicated ''LtpInspection'' diagnostic event or variant, integrated with existing packet diagnostics. Keep events bounded and non-blocking, and never modify forwarded datagrams.\n\n**Additional recommendations:** Complete Phase 1 with strict bounds checking, malformed/truncated SDNV tests, RFC 5326 reference vectors, and tests proving byte-identical forwarding. Ensure inspection distinguishes invalid LTP from ordinary non-LTP traffic without interrupting relay operation. Make outage timing deterministic and define whether packets are dropped or buffered during outages; default to dropping unless buffering is explicitly configured.\n\nKeep LTP session management, retransmission, persistent storage, security extensions, and full protocol compliance out of scope. Use ION or ''licklider'' as external integration-test peers where practical.\n\nApprove Phase 1 for implementation once these decisions are incorporated into the proposal and acceptance criteria." Relevant code: crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, crates/rer/src/sim/channel.rs.'
+    acceptance:
+      - Deserializing a configuration YAML containing stream option inspection without option ltp defaults to None and preserves existing inspection behavior.
+      - Running rer validate on a configuration with option ltp and option max_inspect_bytes set to 0 returns a validation error reporting an invalid inspection size limit.
+      - In crates/rer/src/diagnostics.rs, creating an LtpInspection diagnostic event with session originator, session number, and segment type serializes into JSON containing the structured LTP metadata.
+      - In crates/rer/src/diagnostics.rs, emitting an LtpInspection diagnostic event into a full DiagnosticBuffer drops the event without blocking or panicking.
+
+  - id: RER-F-041
+    order: 41
+    title: Passive LTP stream inspection and transparent relay forwarding
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-040]
+    spec_refs: [§14, §8, §13]
+    test_profile: standard
+    notes: 'Part 3 of 4 of one request. "I approve RER-F-020, implement the proposal with the following decisions:\n\n1. **Configuration:** Nest LTP settings under ''stream.inspection.ltp''. Keep inspection opt-in and preserve existing behavior when disabled.\n\n2. **Parser:** Implement an in-tree, zero-dependency SDNV and LTP header parser. Consider ''licklider-core'' only if future requirements justify full report-claim parsing or stateful LTP functionality.\n\n3. **Detection:** Require explicit per-stream configuration rather than automatically enabling inspection based on UDP port 1113. Port-based detection may be offered later as an optional convenience, never as a substitute for explicit configuration.\n\n4. **Contact schedules:** Start with deterministic relative millisecond outage windows for the simulation harness. Design the interface so CCSDS/ION contact plans can be imported later without coupling the core simulator to a specific format.\n\n5. **Diagnostics:** Use a dedicated ''LtpInspection'' diagnostic event or variant, integrated with existing packet diagnostics. Keep events bounded and non-blocking, and never modify forwarded datagrams.\n\n**Additional recommendations:** Complete Phase 1 with strict bounds checking, malformed/truncated SDNV tests, RFC 5326 reference vectors, and tests proving byte-identical forwarding. Ensure inspection distinguishes invalid LTP from ordinary non-LTP traffic without interrupting relay operation. Make outage timing deterministic and define whether packets are dropped or buffered during outages; default to dropping unless buffering is explicitly configured.\n\nKeep LTP session management, retransmission, persistent storage, security extensions, and full protocol compliance out of scope. Use ION or ''licklider'' as external integration-test peers where practical.\n\nApprove Phase 1 for implementation once these decisions are incorporated into the proposal and acceptance criteria." Relevant code: crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, crates/rer/src/sim/channel.rs.'
+    acceptance:
+      - In crates/rer/src/relay.rs, forwarding a UDP datagram containing a valid LTP segment on an inspected stream sends the exact datagram payload bytes byte-identically to destination sockets.
+      - In crates/rer/src/relay.rs, forwarding a UDP datagram containing a valid LTP segment records an LtpInspection diagnostic event with extracted session identifier in the diagnostic buffer while forwarding the datagram unmodified.
+      - When an inspected stream receives non-LTP datagram traffic, the relay forwards the payload unmodified and records a diagnostic event indicating unparsed traffic without interrupting relay operation.
+      - A UDP stream on port 1113 without explicit inspection configuration forwards datagrams byte-identically without emitting LtpInspection diagnostic events.
+      - In docs/CONFIGURATION.md, documentation for stream option inspection specifies that LTP support performs passive metadata inspection without session management, retransmissions, or timer handling.
+
+  - id: RER-F-042
+    order: 42
+    title: Deterministic contact schedule outage simulation for channel harness
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-041]
+    spec_refs: [§14, §8, §13]
+    test_profile: standard
+    notes: 'Part 4 of 4 of one request. "I approve RER-F-020, implement the proposal with the following decisions:\n\n1. **Configuration:** Nest LTP settings under ''stream.inspection.ltp''. Keep inspection opt-in and preserve existing behavior when disabled.\n\n2. **Parser:** Implement an in-tree, zero-dependency SDNV and LTP header parser. Consider ''licklider-core'' only if future requirements justify full report-claim parsing or stateful LTP functionality.\n\n3. **Detection:** Require explicit per-stream configuration rather than automatically enabling inspection based on UDP port 1113. Port-based detection may be offered later as an optional convenience, never as a substitute for explicit configuration.\n\n4. **Contact schedules:** Start with deterministic relative millisecond outage windows for the simulation harness. Design the interface so CCSDS/ION contact plans can be imported later without coupling the core simulator to a specific format.\n\n5. **Diagnostics:** Use a dedicated ''LtpInspection'' diagnostic event or variant, integrated with existing packet diagnostics. Keep events bounded and non-blocking, and never modify forwarded datagrams.\n\n**Additional recommendations:** Complete Phase 1 with strict bounds checking, malformed/truncated SDNV tests, RFC 5326 reference vectors, and tests proving byte-identical forwarding. Ensure inspection distinguishes invalid LTP from ordinary non-LTP traffic without interrupting relay operation. Make outage timing deterministic and define whether packets are dropped or buffered during outages; default to dropping unless buffering is explicitly configured.\n\nKeep LTP session management, retransmission, persistent storage, security extensions, and full protocol compliance out of scope. Use ION or ''licklider'' as external integration-test peers where practical.\n\nApprove Phase 1 for implementation once these decisions are incorporated into the proposal and acceptance criteria." Relevant code: crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, crates/rer/src/sim/channel.rs.'
+    acceptance:
+      - In crates/rer/src/sim/channel.rs, configuring ImpairmentConfig with option outage_schedule drops packets whose arrival timestamp falls within a scheduled outage window when buffering is not configured.
+      - In crates/rer/src/sim/channel.rs, configuring ImpairmentConfig with option outage_schedule and option buffer_during_outage holds packets arriving during an outage window and releases them in order when the contact window opens.
+      - In crates/rer/src/sim/channel.rs, processing packets across two identical SimulatedChannel instances initialized with identical PRNG seed and outage_schedule produces identical packet output sequences.
+      - In crates/rer/src/sim/channel.rs, an ImpairmentConfig without option outage_schedule forwards packets according to configured option loss_rate and option delay_ms preserving previous impairment behavior.
+
+  - id: RER-F-043
+    order: 43
+    title: Deterministic queue saturation fault injection scenario
+    type: test
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-017]
+    spec_refs: [§13, §17]
+    test_profile: standard
+    notes: 'Make the fault-injection saturation scenario deterministic, so it forces the queue to overfill even where the sender is slower than the relay, for example by holding the forwarder back or sending enough to overfill the queue regardless of speed. Relevant code: crates/rer/src/sim/fault.rs, crates/rer/tests/fault_injection_tests.rs, crates/rer/src/cli.rs.'
+    acceptance:
+      - In crates/rer/src/sim/fault.rs, FaultInjectionRunner::run_saturation holds the forwarder back until the sender finishes emitting count packets, causing the bounded queue with capacity queue_size to overfill and increment drops_queue_full.
+      - In crates/rer/src/sim/fault.rs, FaultInjectionRunner::run_saturation sets field passed of FaultScenarioResult to true only when rx &gt; 0, tx &gt; 0, and drops &gt; 0.
+      - In crates/rer/tests/fault_injection_tests.rs, test_fault_injection_saturation asserts that calling FaultInjectionRunner::run(FaultType::Saturation) returns a FaultScenarioResult with field passed equal to true and field fault_events_count greater than 0.
+      - In crates/rer/tests/fault_injection_tests.rs, calling FaultInjectionRunner::run_saturation with each of the three policies DropPolicy::DropOldest, DropPolicy::DropNewest, and DropPolicy::Reject returns a FaultScenarioResult with field passed equal to true and field fault_events_count greater than 0.
+
+  - id: RER-F-044
+    order: 44
+    title: SRT research and integration proposal
+    type: research
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-020]
+    spec_refs: [§14]
+    test_profile: fast
+    notes: 'Research and create a proposal to add support for protocol SRT Relevant code: docs/SPEC.md, FEATURES.yaml, docs/proposals/RER-F-020.md.'
+    acceptance:
+      - A survey of the SRT protocol standard in docs/proposals details packet formats, handshake sequence, and timer-based retransmission mechanisms.
+      - A review of existing open-source SRT implementations in docs/proposals evaluates license terms for compatibility with the Apache-2.0 license.
+      - An integration proposal in docs/proposals outlines modular inspection and diagnostics integration with crates/rer/src/relay.rs, crates/rer/src/config.rs, and crates/rer/src/diagnostics.rs.
+      - The proposal document in docs/proposals explicitly states that no full SRT protocol compliance or encryption engine is claimed.
+
+  - id: RER-F-045
+    order: 45
+    title: MAVLink research and integration proposal
+    type: research
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-006, RER-F-028, RER-F-010]
+    spec_refs: [§14, §8]
+    test_profile: fast
+    notes: 'Research and create a proposal to add support for protocol MAVLink Relevant code: docs/SPEC.md, crates/rer/src/config.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - A survey of MAVLink protocol versions 1 and 2 and existing open-source implementations documents framing, message formats, CRC validation, and library licenses.
+      - An integration proposal for stream inspection, message framing, and diagnostics in crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, and crates/rer/src/relay.rs is prepared for owner review.
+      - The proposal explicitly states that full MAVLink protocol compliance, autonomous vehicle control, and stateful autopilot session management are not claimed.
+      - The proposal identifies the smallest first implementation step for in-tree MAVLink packet header parsing and sequence tracking.
+
+  - id: RER-F-046
+    order: 46
+    title: In-tree SRT packet header parser
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-044]
+    spec_refs: [§8, §13, §14]
+    test_profile: standard
+    notes: 'Part 1 of 4 of one request. Implement RER-F-044 as an optional SRT (Secure Reliable Transport) packet inspection feature, improving debugging without compromising RER''s core relay functionality. Requirements Parse the 16-byte SRT header, distinguishing data and control packets. Extract available metadata, including sequence numbers, socket IDs, and control types. Integrate with InspectionConfig and the existing non-blocking diagnostics buffer. Inspection must be disabled by default, avoid unnecessary allocations, and never block forwarding. Extend the impairment harness to test SRT traffic under deterministic packet loss, reordering, and jitter, using external SRT endpoints where practical. Add tests for valid packets, truncated headers, malformed extensions, unknown types, boundary conditions, and byte-for-byte forwarding. Recommendations Treat packets as untrusted input. Enforce bounds checks and prevent panics, excessive processing, and diagnostic-buffer exhaustion. Distinguish observed metadata from inferred connection state. Passive inspection cannot verify successful handshakes, encryption, or retransmission recovery. Avoid logging encryption keys or unnecessarily exposing sensitive identifiers. Benchmark throughput and latency with inspection enabled and disabled. Keep SRT termination, encryption management, and full protocol implementation out of scope; consider them separately if justified. Acceptance Criteria: Inspection is opt-in; existing relay behavior remains unchanged; packets are forwarded unmodified; malformed traffic cannot crash the relay; diagnostics remain bounded and non-blocking; and automated tests pass. Implement the minimal parser first, followed by diagnostics integration and impairment testing. This delivers practical debugging value while controlling complexity. Relevant code: crates/rer/src/config.rs, docs/proposals/RER-F-044.md, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/srt.rs, parsing a 16-byte buffer with packet type bit 0 extracts data packet sequence number, message number, timestamp, and destination socket ID.
+      - In crates/rer/src/srt.rs, parsing a 16-byte buffer with packet type bit 1 extracts control type, type-specific information, timestamp, and destination socket ID.
+      - In crates/rer/src/srt.rs, parsing an input buffer shorter than 16 bytes returns an error indicating truncated header.
+      - In crates/rer/src/srt.rs, parsing an SRT Handshake control packet extracts handshake type, protocol version, and initial sequence number.
+      - In crates/rer/src/srt.rs, evaluating arbitrary non-SRT payload bytes returns a parse status distinguishing non-SRT traffic from valid SRT packets without panicking.
+
+  - id: RER-F-047
+    order: 47
+    title: SRT inspection configuration and SrtInspection diagnostic event
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-046]
+    spec_refs: [§8, §13, §14]
+    test_profile: standard
+    notes: 'Part 2 of 4 of one request. Implement RER-F-044 as an optional SRT (Secure Reliable Transport) packet inspection feature, improving debugging without compromising RER''s core relay functionality. Requirements Parse the 16-byte SRT header, distinguishing data and control packets. Extract available metadata, including sequence numbers, socket IDs, and control types. Integrate with InspectionConfig and the existing non-blocking diagnostics buffer. Inspection must be disabled by default, avoid unnecessary allocations, and never block forwarding. Extend the impairment harness to test SRT traffic under deterministic packet loss, reordering, and jitter, using external SRT endpoints where practical. Add tests for valid packets, truncated headers, malformed extensions, unknown types, boundary conditions, and byte-for-byte forwarding. Recommendations Treat packets as untrusted input. Enforce bounds checks and prevent panics, excessive processing, and diagnostic-buffer exhaustion. Distinguish observed metadata from inferred connection state. Passive inspection cannot verify successful handshakes, encryption, or retransmission recovery. Avoid logging encryption keys or unnecessarily exposing sensitive identifiers. Benchmark throughput and latency with inspection enabled and disabled. Keep SRT termination, encryption management, and full protocol implementation out of scope; consider them separately if justified. Acceptance Criteria: Inspection is opt-in; existing relay behavior remains unchanged; packets are forwarded unmodified; malformed traffic cannot crash the relay; diagnostics remain bounded and non-blocking; and automated tests pass. Implement the minimal parser first, followed by diagnostics integration and impairment testing. This delivers practical debugging value while controlling complexity. Relevant code: crates/rer/src/config.rs, docs/proposals/RER-F-044.md, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - Deserializing a configuration YAML containing stream option inspection without option srt defaults to None and preserves existing inspection behavior.
+      - Running rer validate on a configuration with option srt and option max_inspect_bytes set to 0 returns a validation error reporting an invalid inspection size limit.
+      - In crates/rer/src/diagnostics.rs, creating an SrtInspection diagnostic event with destination socket ID, timestamp, and packet kind serializes into JSON containing the structured SRT metadata.
+      - In crates/rer/src/diagnostics.rs, emitting an SrtInspection diagnostic event into a full DiagnosticBuffer drops the event without blocking or panicking.
+
+  - id: RER-F-048
+    order: 48
+    title: Passive SRT stream inspection and transparent relay forwarding
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-047]
+    spec_refs: [§8, §13, §14]
+    test_profile: standard
+    notes: 'Part 3 of 4 of one request. Implement RER-F-044 as an optional SRT (Secure Reliable Transport) packet inspection feature, improving debugging without compromising RER''s core relay functionality. Requirements Parse the 16-byte SRT header, distinguishing data and control packets. Extract available metadata, including sequence numbers, socket IDs, and control types. Integrate with InspectionConfig and the existing non-blocking diagnostics buffer. Inspection must be disabled by default, avoid unnecessary allocations, and never block forwarding. Extend the impairment harness to test SRT traffic under deterministic packet loss, reordering, and jitter, using external SRT endpoints where practical. Add tests for valid packets, truncated headers, malformed extensions, unknown types, boundary conditions, and byte-for-byte forwarding. Recommendations Treat packets as untrusted input. Enforce bounds checks and prevent panics, excessive processing, and diagnostic-buffer exhaustion. Distinguish observed metadata from inferred connection state. Passive inspection cannot verify successful handshakes, encryption, or retransmission recovery. Avoid logging encryption keys or unnecessarily exposing sensitive identifiers. Benchmark throughput and latency with inspection enabled and disabled. Keep SRT termination, encryption management, and full protocol implementation out of scope; consider them separately if justified. Acceptance Criteria: Inspection is opt-in; existing relay behavior remains unchanged; packets are forwarded unmodified; malformed traffic cannot crash the relay; diagnostics remain bounded and non-blocking; and automated tests pass. Implement the minimal parser first, followed by diagnostics integration and impairment testing. This delivers practical debugging value while controlling complexity. Relevant code: crates/rer/src/config.rs, docs/proposals/RER-F-044.md, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/relay.rs, forwarding a UDP datagram on a stream with option srt configured sends the exact datagram payload bytes unmodified to destination sockets.
+      - In crates/rer/src/relay.rs, forwarding a UDP datagram containing a valid SRT data packet records an SrtInspection diagnostic event with extracted sequence number in the diagnostic buffer while forwarding the datagram unmodified.
+      - When an inspected stream receives non-SRT or truncated datagrams, the relay forwards the payload unmodified and records a diagnostic event indicating unparsed traffic without interrupting relay operation.
+      - A UDP stream without option srt configured forwards datagrams byte-identically without emitting SrtInspection diagnostic events.
+      - In docs/CONFIGURATION.md, documentation for stream option inspection specifies that SRT support performs passive metadata inspection without stream termination, encryption management, or retransmission recovery.
+
+  - id: RER-F-049
+    order: 49
+    title: Channel impairment testing harness for SRT traffic
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-048]
+    spec_refs: [§8, §13, §14]
+    test_profile: standard
+    notes: 'Part 4 of 4 of one request. Implement RER-F-044 as an optional SRT (Secure Reliable Transport) packet inspection feature, improving debugging without compromising RER''s core relay functionality. Requirements Parse the 16-byte SRT header, distinguishing data and control packets. Extract available metadata, including sequence numbers, socket IDs, and control types. Integrate with InspectionConfig and the existing non-blocking diagnostics buffer. Inspection must be disabled by default, avoid unnecessary allocations, and never block forwarding. Extend the impairment harness to test SRT traffic under deterministic packet loss, reordering, and jitter, using external SRT endpoints where practical. Add tests for valid packets, truncated headers, malformed extensions, unknown types, boundary conditions, and byte-for-byte forwarding. Recommendations Treat packets as untrusted input. Enforce bounds checks and prevent panics, excessive processing, and diagnostic-buffer exhaustion. Distinguish observed metadata from inferred connection state. Passive inspection cannot verify successful handshakes, encryption, or retransmission recovery. Avoid logging encryption keys or unnecessarily exposing sensitive identifiers. Benchmark throughput and latency with inspection enabled and disabled. Keep SRT termination, encryption management, and full protocol implementation out of scope; consider them separately if justified. Acceptance Criteria: Inspection is opt-in; existing relay behavior remains unchanged; packets are forwarded unmodified; malformed traffic cannot crash the relay; diagnostics remain bounded and non-blocking; and automated tests pass. Implement the minimal parser first, followed by diagnostics integration and impairment testing. This delivers practical debugging value while controlling complexity. Relevant code: crates/rer/src/config.rs, docs/proposals/RER-F-044.md, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/sim/channel.rs, forwarding SRT packets through forward_udp_loop with configured option loss_rate drops datagrams deterministically according to the configured PRNG seed.
+      - In crates/rer/src/sim/channel.rs, forwarding SRT packets through forward_udp_loop with configured option reorder_rate reorders consecutive datagrams while preserving payload byte integrity of delivered packets.
+      - In crates/rer/src/sim/channel.rs, forwarding SRT packets through forward_udp_loop with configured option jitter_ms applies variable transmission delay to datagrams without corrupting packet headers.
+      - In crates/rer/src/sim/channel.rs, processing identical sequences of SRT datagrams across two SimulatedChannel instances initialized with identical PRNG seed produces identical packet output sequences.
+
+  - id: RER-F-050
+    order: 50
+    title: In-tree MAVLink packet header parser
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-045]
+    spec_refs: [§8, §14]
+    test_profile: standard
+    notes: 'Part 1 of 4 of one request. Implement RER-F-045 as an optional, zero-dependency MAVLink inspection and framing module supporting MAVLink 1 and 2. Requirements Parse MAVLink headers, message IDs, system/component IDs, sequence numbers, and optional signatures without modifying forwarded packets. Track sequence continuity independently per (sysid, compid) to prevent false packet-loss alerts on multiplexed streams. Support native MAVLink TCP framing using self-delimiting frames, configurable alongside existing framing modes. Integrate metadata and sequence-loss events with RER''s existing diagnostics system. Keep inspection opt-in and non-blocking. Add comprehensive tests for both versions, signed packets, truncated/malformed frames, sequence wraparound, multiplexed sources, and TCP streams split across reads. Recommendations Preserve byte-for-byte forwarding; malformed input must never crash or stall the relay. Treat unknown MAVLink 2 incompatibility flags as an inspection/validation warning, not permission to silently alter or drop traffic. Do not claim CRC verification without the correct dialect-specific CRC_EXTRA definitions. Distinguish sequence gaps from confirmed packet loss; duplicates, reordering, and counter wraparound require careful handling. Benchmark throughput and memory overhead. Keep autopilot control, message modification, and signing-key management out of scope. Acceptance Criteria: MAVLink 1/2 parsing works correctly, per-source sequence tracking produces accurate diagnostics, TCP framing handles fragmented and coalesced frames, malformed traffic is handled safely, and existing relay behavior remains unchanged when inspection is disabled. Implement the parser first, followed by sequence tracking, TCP framing, and integration tests. This provides useful UAV telemetry debugging while preserving RER''s role as a transparent engineering relay. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/mavlink.rs, parsing a buffer beginning with magic byte 0xFE extracts MAVLink 1 sequence number, system ID, component ID, 8-bit message ID, and total packet length calculated as payload length plus 8 bytes.
+      - In crates/rer/src/mavlink.rs, parsing a buffer beginning with magic byte 0xFD without signature flag extracts MAVLink 2 sequence number, system ID, component ID, 24-bit little-endian message ID, and total packet length calculated as payload length plus 12 bytes.
+      - In crates/rer/src/mavlink.rs, parsing a buffer beginning with magic byte 0xFD with incompatibility flag bit 0 set calculates total packet length as payload length plus 25 bytes.
+      - In crates/rer/src/mavlink.rs, parsing an input buffer whose first byte is neither 0xFE nor 0xFD returns an error indicating an invalid magic marker.
+      - In crates/rer/src/mavlink.rs, parsing an input buffer shorter than minimal header length or shorter than declared total packet length returns an error indicating a truncated packet.
+      - In crates/rer/src/mavlink.rs, evaluating a MAVLink 2 packet with unknown incompatibility flag bits returns a parse warning while preserving extracted header metadata.
+
+  - id: RER-F-051
+    order: 51
+    title: Per-source MAVLink sequence tracking and diagnostic integration
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-050]
+    spec_refs: [§8, §14]
+    test_profile: standard
+    notes: 'Part 2 of 4 of one request. Implement RER-F-045 as an optional, zero-dependency MAVLink inspection and framing module supporting MAVLink 1 and 2. Requirements Parse MAVLink headers, message IDs, system/component IDs, sequence numbers, and optional signatures without modifying forwarded packets. Track sequence continuity independently per (sysid, compid) to prevent false packet-loss alerts on multiplexed streams. Support native MAVLink TCP framing using self-delimiting frames, configurable alongside existing framing modes. Integrate metadata and sequence-loss events with RER''s existing diagnostics system. Keep inspection opt-in and non-blocking. Add comprehensive tests for both versions, signed packets, truncated/malformed frames, sequence wraparound, multiplexed sources, and TCP streams split across reads. Recommendations Preserve byte-for-byte forwarding; malformed input must never crash or stall the relay. Treat unknown MAVLink 2 incompatibility flags as an inspection/validation warning, not permission to silently alter or drop traffic. Do not claim CRC verification without the correct dialect-specific CRC_EXTRA definitions. Distinguish sequence gaps from confirmed packet loss; duplicates, reordering, and counter wraparound require careful handling. Benchmark throughput and memory overhead. Keep autopilot control, message modification, and signing-key management out of scope. Acceptance Criteria: MAVLink 1/2 parsing works correctly, per-source sequence tracking produces accurate diagnostics, TCP framing handles fragmented and coalesced frames, malformed traffic is handled safely, and existing relay behavior remains unchanged when inspection is disabled. Implement the parser first, followed by sequence tracking, TCP framing, and integration tests. This provides useful UAV telemetry debugging while preserving RER''s role as a transparent engineering relay. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/mavlink.rs, sequence tracking maintains 8-bit sequence counters modulo 256 independently for two distinct system and component identifier sources, detecting a sequence gap on one source without altering continuity state on the other source.
+      - In crates/rer/src/mavlink.rs, sequence tracking receiving a duplicate sequence number for an existing source increments duplicate counters and identifies duplicate packets without dropping traffic.
+      - In crates/rer/src/diagnostics.rs, serializing a DiagnosticEvent containing MAVLink system ID, component ID, sequence number, and 24-bit message ID produces a JSON object containing the structured MAVLink metadata fields.
+      - Running rer validate on a configuration where both option mavlink sequence tracking and option sequence tracking are enabled on the same stream returns a validation error reporting conflicting sequence tracking.
+      - Deserializing a configuration YAML containing a stream without option mavlink defaults to None and preserves existing relay configuration behavior.
+
+  - id: RER-F-052
+    order: 52
+    title: Native MAVLink TCP framing support
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-051]
+    spec_refs: [§8, §14]
+    test_profile: standard
+    notes: 'Part 3 of 4 of one request. Implement RER-F-045 as an optional, zero-dependency MAVLink inspection and framing module supporting MAVLink 1 and 2. Requirements Parse MAVLink headers, message IDs, system/component IDs, sequence numbers, and optional signatures without modifying forwarded packets. Track sequence continuity independently per (sysid, compid) to prevent false packet-loss alerts on multiplexed streams. Support native MAVLink TCP framing using self-delimiting frames, configurable alongside existing framing modes. Integrate metadata and sequence-loss events with RER''s existing diagnostics system. Keep inspection opt-in and non-blocking. Add comprehensive tests for both versions, signed packets, truncated/malformed frames, sequence wraparound, multiplexed sources, and TCP streams split across reads. Recommendations Preserve byte-for-byte forwarding; malformed input must never crash or stall the relay. Treat unknown MAVLink 2 incompatibility flags as an inspection/validation warning, not permission to silently alter or drop traffic. Do not claim CRC verification without the correct dialect-specific CRC_EXTRA definitions. Distinguish sequence gaps from confirmed packet loss; duplicates, reordering, and counter wraparound require careful handling. Benchmark throughput and memory overhead. Keep autopilot control, message modification, and signing-key management out of scope. Acceptance Criteria: MAVLink 1/2 parsing works correctly, per-source sequence tracking produces accurate diagnostics, TCP framing handles fragmented and coalesced frames, malformed traffic is handled safely, and existing relay behavior remains unchanged when inspection is disabled. Implement the parser first, followed by sequence tracking, TCP framing, and integration tests. This provides useful UAV telemetry debugging while preserving RER''s role as a transparent engineering relay. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/framing.rs, reading from a TCP stream delivering a MAVLink 1 or MAVLink 2 frame fragmented across multiple 1-byte reads reassembles the complete frame matching the original transmitted bytes.
+      - In crates/rer/src/framing.rs, reading from a TCP stream delivering two concatenated MAVLink frames in a single read buffer yields the two frames individually at their calculated frame length boundaries.
+      - In crates/rer/src/framing.rs, reading a MAVLink TCP frame declaring a length that exceeds the configured maximum frame size returns an invalid data error without panicking.
+      - In crates/rer/src/framing.rs, writing a MAVLink frame using write_frame_with_mode transmits raw packet bytes without prepending a 4-byte length prefix.
+      - In crates/rer/src/config.rs, configuring option framing with value mavlink deserializes into FramingMode::Mavlink.
+
+  - id: RER-F-053
+    order: 53
+    title: MAVLink relay integration and performance benchmarks
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-052]
+    spec_refs: [§8, §14]
+    test_profile: standard
+    notes: 'Part 4 of 4 of one request. Implement RER-F-045 as an optional, zero-dependency MAVLink inspection and framing module supporting MAVLink 1 and 2. Requirements Parse MAVLink headers, message IDs, system/component IDs, sequence numbers, and optional signatures without modifying forwarded packets. Track sequence continuity independently per (sysid, compid) to prevent false packet-loss alerts on multiplexed streams. Support native MAVLink TCP framing using self-delimiting frames, configurable alongside existing framing modes. Integrate metadata and sequence-loss events with RER''s existing diagnostics system. Keep inspection opt-in and non-blocking. Add comprehensive tests for both versions, signed packets, truncated/malformed frames, sequence wraparound, multiplexed sources, and TCP streams split across reads. Recommendations Preserve byte-for-byte forwarding; malformed input must never crash or stall the relay. Treat unknown MAVLink 2 incompatibility flags as an inspection/validation warning, not permission to silently alter or drop traffic. Do not claim CRC verification without the correct dialect-specific CRC_EXTRA definitions. Distinguish sequence gaps from confirmed packet loss; duplicates, reordering, and counter wraparound require careful handling. Benchmark throughput and memory overhead. Keep autopilot control, message modification, and signing-key management out of scope. Acceptance Criteria: MAVLink 1/2 parsing works correctly, per-source sequence tracking produces accurate diagnostics, TCP framing handles fragmented and coalesced frames, malformed traffic is handled safely, and existing relay behavior remains unchanged when inspection is disabled. Implement the parser first, followed by sequence tracking, TCP framing, and integration tests. This provides useful UAV telemetry debugging while preserving RER''s role as a transparent engineering relay. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/relay.rs, forwarding a UDP datagram on a stream with MAVLink inspection enabled forwards the exact datagram payload bytes unmodified to destination endpoints while recording sequence metadata in diagnostic events.
+      - In crates/rer/tests/mavlink_integration_tests.rs, forwarding multiplexed MAVLink streams from two distinct system and component identifier pairs preserves independent sequence continuity counters without emitting false sequence gap events.
+      - In crates/rer/src/relay.rs, receiving a malformed or truncated MAVLink packet on an inspected stream drops the packet by default, increments dropped packet counters, and emits a dropped diagnostic event.
+      - In crates/rer/src/relay.rs, receiving a malformed MAVLink packet on an inspected stream configured with option passthrough_on_error forwards the payload unmodified to destination endpoints while recording a validation failure event.
+      - In crates/rer/src/relay.rs, forwarding traffic on a stream without MAVLink inspection configured delivers datagrams byte-identically without invoking MAVLink parsing overhead.
+
+  - id: RER-F-054
+    order: 54
+    title: MQTT research and integration proposal
+    type: research
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-045]
+    spec_refs: [§14, §8]
+    test_profile: fast
+    notes: 'Research and create a proposal to add support for protocol MQTT Relevant code: docs/SPEC.md, crates/rer/src/config.rs, crates/rer/src/framing.rs.'
+    acceptance:
+      - A survey of MQTT protocol specifications covering MQTT v3.1.1, MQTT v5.0, and MQTT-SN in docs/proposals details packet fixed headers, variable-length remaining length encoding, and packet types.
+      - A review of existing open-source MQTT implementations in docs/proposals evaluates library licenses for compatibility with the Apache-2.0 license.
+      - An integration proposal in docs/proposals outlines modular inspection, stream framing, and diagnostics integration with crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, and crates/rer/src/relay.rs.
+      - The proposal document in docs/proposals explicitly states that full MQTT broker functionality, topic subscription filtering, and message persistence are not claimed.
+      - The proposal identifies the smallest first implementation step for in-tree MQTT fixed header parsing and packet length extraction.
+
+  - id: RER-F-055
+    order: 55
+    title: KISS and AX.25 research and integration proposal
+    type: research
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-045]
+    spec_refs: [§14, §8]
+    test_profile: fast
+    notes: 'Research and create a proposal to add support for protocol KISS/AX.25 Relevant code: docs/SPEC.md, crates/rer/src/framing.rs, crates/rer/src/config.rs.'
+    acceptance:
+      - A survey of the KISS framing protocol and AX.25 packet specifications in docs/proposals details FEND byte delimiting, escape sequences, callsign address encoding, control fields, and PID types.
+      - A review of existing open-source KISS and AX.25 implementations in docs/proposals evaluates license terms for compatibility with the Apache-2.0 license.
+      - An integration proposal in docs/proposals outlines modular stream inspection, TCP framing, and diagnostic events for crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs, and crates/rer/src/relay.rs.
+      - The proposal document in docs/proposals explicitly states that full AX.25 connected-mode state machines, TNC modem hardware control, and physical-layer modulation are not claimed.
+      - The proposal in docs/proposals identifies the smallest first implementation step for in-tree KISS frame encoding and decoding.
+
+  - id: RER-F-056
+    order: 56
+    title: In-tree MQTT fixed header parser and variable-byte integer codec
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-054]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 1 of 4 of one request. Implement RER-F-054 as a modular, zero-dependency MQTT inspection and framing feature supporting MQTT 3.1.1 and 5.0, with MQTT-SN support staged separately. **Requirements** 1. Implement an in-tree parser for fixed headers, packet types, flags, and variable-length integers. 2. Add opt-in MQTT TCP framing that handles fragmented reads, concatenated packets, and configurable maximum frame sizes. 3. Integrate packet metadata and validation errors with RER''s existing non-blocking diagnostics. 4. Add comprehensive tests covering all packet types, length boundaries, malformed headers, truncated frames, and forwarding behavior. **Recommendations** - Keep MQTT-SN separate from standard MQTT configuration or clearly isolate it through an explicit protocol variant, since its framing and transport differ. - On malformed TCP framing, terminate the affected stream by default. Avoid heuristic resynchronization that could misidentify payload bytes as headers. - Keep topic extraction disabled by default; if added, enforce length limits and redact sensitive topic data where appropriate. - Do not use MQTT packet identifiers as generic sequence numbers. Their meaning depends on QoS exchanges and session state. - Enforce packet-size limits before allocation and preserve existing relay behavior when inspection is disabled. - Report successful local transmission as ''Forwarded'', never as proof of downstream receipt or broker acceptance. **Scope:** No broker functionality, subscription routing, persistence, TLS termination, or application-payload decoding. **Acceptance Criteria:** Zero new dependencies, bounded memory use, correct framing, safe malformed-packet handling, accurate diagnostics, and passing automated tests. Implement the parser and tests first, then TCP framing and diagnostics. Add MQTT-SN only after standard MQTT support is stable. This delivers useful IoT and telemetry debugging while keeping RER lightweight and transparent. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/mqtt.rs, decoding a variable byte integer from byte buffer [0x80, 0x01] returns a decoded value of 128 and 2 bytes consumed.
+      - In crates/rer/src/mqtt.rs, decoding a variable byte integer containing 5 consecutive bytes with the continuation bit set returns an error indicating length overflow beyond 4 octets.
+      - In crates/rer/src/mqtt.rs, parsing a fixed header with packet type 1 for CONNECT and flag bits 0b0001 returns an error rejecting non-zero flags.
+      - In crates/rer/src/mqtt.rs, parsing a 2-byte PINGREQ packet with first byte 0xC0 and remaining length byte 0x00 returns an MqttFixedHeader with packet type 12, flags 0, remaining length 0, and total packet length 2.
+      - In crates/rer/src/mqtt.rs, parsing a buffer shorter than the declared variable byte integer or declared remaining length returns an error indicating truncated packet data.
+      - In crates/rer/src/mqtt.rs, parsing a byte buffer whose first byte has 4 high bits equal to 0 returns an error indicating forbidden packet type 0.
+
+  - id: RER-F-057
+    order: 57
+    title: Opt-in MQTT TCP stream framing support
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-056]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 2 of 4 of one request. Implement RER-F-054 as a modular, zero-dependency MQTT inspection and framing feature supporting MQTT 3.1.1 and 5.0, with MQTT-SN support staged separately. **Requirements** 1. Implement an in-tree parser for fixed headers, packet types, flags, and variable-length integers. 2. Add opt-in MQTT TCP framing that handles fragmented reads, concatenated packets, and configurable maximum frame sizes. 3. Integrate packet metadata and validation errors with RER''s existing non-blocking diagnostics. 4. Add comprehensive tests covering all packet types, length boundaries, malformed headers, truncated frames, and forwarding behavior. **Recommendations** - Keep MQTT-SN separate from standard MQTT configuration or clearly isolate it through an explicit protocol variant, since its framing and transport differ. - On malformed TCP framing, terminate the affected stream by default. Avoid heuristic resynchronization that could misidentify payload bytes as headers. - Keep topic extraction disabled by default; if added, enforce length limits and redact sensitive topic data where appropriate. - Do not use MQTT packet identifiers as generic sequence numbers. Their meaning depends on QoS exchanges and session state. - Enforce packet-size limits before allocation and preserve existing relay behavior when inspection is disabled. - Report successful local transmission as ''Forwarded'', never as proof of downstream receipt or broker acceptance. **Scope:** No broker functionality, subscription routing, persistence, TLS termination, or application-payload decoding. **Acceptance Criteria:** Zero new dependencies, bounded memory use, correct framing, safe malformed-packet handling, accurate diagnostics, and passing automated tests. Implement the parser and tests first, then TCP framing and diagnostics. Add MQTT-SN only after standard MQTT support is stable. This delivers useful IoT and telemetry debugging while keeping RER lightweight and transparent. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/framing.rs, reading from a TCP stream delivering an MQTT packet fragmented across 1-byte reads reassembles the complete packet matching the transmitted bytes.
+      - In crates/rer/src/framing.rs, reading from a TCP stream delivering two concatenated MQTT packets in a single read buffer yields the two packets individually at their calculated remaining length boundaries.
+      - In crates/rer/src/framing.rs, reading an MQTT TCP frame declaring a remaining length that exceeds the configured maximum frame size returns an invalid data error without allocating the declared frame size.
+      - In crates/rer/src/framing.rs, reading an MQTT frame from a TCP stream with a variable byte integer exceeding 4 octets returns an invalid data error and terminates the stream.
+      - In crates/rer/src/framing.rs, writing an MQTT packet using write_frame_with_mode transmits raw packet bytes without prepending a 4-byte length prefix.
+      - In crates/rer/src/config.rs, configuring option framing with value mqtt deserializes into FramingMode::Mqtt.
+
+  - id: RER-F-058
+    order: 58
+    title: MQTT stream configuration model and diagnostic event telemetry
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-057]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 3 of 4 of one request. Implement RER-F-054 as a modular, zero-dependency MQTT inspection and framing feature supporting MQTT 3.1.1 and 5.0, with MQTT-SN support staged separately. **Requirements** 1. Implement an in-tree parser for fixed headers, packet types, flags, and variable-length integers. 2. Add opt-in MQTT TCP framing that handles fragmented reads, concatenated packets, and configurable maximum frame sizes. 3. Integrate packet metadata and validation errors with RER''s existing non-blocking diagnostics. 4. Add comprehensive tests covering all packet types, length boundaries, malformed headers, truncated frames, and forwarding behavior. **Recommendations** - Keep MQTT-SN separate from standard MQTT configuration or clearly isolate it through an explicit protocol variant, since its framing and transport differ. - On malformed TCP framing, terminate the affected stream by default. Avoid heuristic resynchronization that could misidentify payload bytes as headers. - Keep topic extraction disabled by default; if added, enforce length limits and redact sensitive topic data where appropriate. - Do not use MQTT packet identifiers as generic sequence numbers. Their meaning depends on QoS exchanges and session state. - Enforce packet-size limits before allocation and preserve existing relay behavior when inspection is disabled. - Report successful local transmission as ''Forwarded'', never as proof of downstream receipt or broker acceptance. **Scope:** No broker functionality, subscription routing, persistence, TLS termination, or application-payload decoding. **Acceptance Criteria:** Zero new dependencies, bounded memory use, correct framing, safe malformed-packet handling, accurate diagnostics, and passing automated tests. Implement the parser and tests first, then TCP framing and diagnostics. Add MQTT-SN only after standard MQTT support is stable. This delivers useful IoT and telemetry debugging while keeping RER lightweight and transparent. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/config.rs, configuring option mqtt deserializes into MqttConfig with default validation settings.
+      - In crates/rer/src/config.rs, calling source_framing on a StreamConfig configured with option mqtt specifying framing mqtt returns FramingMode::Mqtt.
+      - In crates/rer/src/diagnostics.rs, serializing a DiagnosticEvent populated with MQTT packet type 3, packet type name PUBLISH, QoS 1, and packet identifier 100 emits a JSON object containing the structured MQTT metadata fields.
+      - In crates/rer/src/diagnostics.rs, recording local transmission of an inspected MQTT packet sets stage to DiagnosticStage::SendSucceeded without asserting downstream broker delivery.
+      - In crates/rer/src/config.rs, deserializing a stream configuration YAML omitting option mqtt defaults field mqtt to None and preserves existing stream configuration values.
+
+  - id: RER-F-059
+    order: 59
+    title: MQTT relay forwarding integration and stream error handling
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-058]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 4 of 4 of one request. Implement RER-F-054 as a modular, zero-dependency MQTT inspection and framing feature supporting MQTT 3.1.1 and 5.0, with MQTT-SN support staged separately. **Requirements** 1. Implement an in-tree parser for fixed headers, packet types, flags, and variable-length integers. 2. Add opt-in MQTT TCP framing that handles fragmented reads, concatenated packets, and configurable maximum frame sizes. 3. Integrate packet metadata and validation errors with RER''s existing non-blocking diagnostics. 4. Add comprehensive tests covering all packet types, length boundaries, malformed headers, truncated frames, and forwarding behavior. **Recommendations** - Keep MQTT-SN separate from standard MQTT configuration or clearly isolate it through an explicit protocol variant, since its framing and transport differ. - On malformed TCP framing, terminate the affected stream by default. Avoid heuristic resynchronization that could misidentify payload bytes as headers. - Keep topic extraction disabled by default; if added, enforce length limits and redact sensitive topic data where appropriate. - Do not use MQTT packet identifiers as generic sequence numbers. Their meaning depends on QoS exchanges and session state. - Enforce packet-size limits before allocation and preserve existing relay behavior when inspection is disabled. - Report successful local transmission as ''Forwarded'', never as proof of downstream receipt or broker acceptance. **Scope:** No broker functionality, subscription routing, persistence, TLS termination, or application-payload decoding. **Acceptance Criteria:** Zero new dependencies, bounded memory use, correct framing, safe malformed-packet handling, accurate diagnostics, and passing automated tests. Implement the parser and tests first, then TCP framing and diagnostics. Add MQTT-SN only after standard MQTT support is stable. This delivers useful IoT and telemetry debugging while keeping RER lightweight and transparent. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/relay.rs, forwarding a valid MQTT packet on a stream with MQTT inspection enabled transmits the payload unmodified to destination endpoints while recording packet type and QoS in diagnostic events.
+      - In crates/rer/src/relay.rs, receiving a malformed MQTT packet with invalid header flags on a stream with MQTT inspection enabled drops the packet by default, increments dropped packet counters, and emits a dropped diagnostic event.
+      - In crates/rer/src/relay.rs, receiving a malformed MQTT packet on an inspected stream configured with option passthrough_on_error forwards the payload unmodified to destination endpoints while recording a validation failure event.
+      - In crates/rer/src/relay.rs, forwarding traffic on a stream without MQTT inspection enabled delivers packets byte-identically without invoking MQTT parsing overhead.
+      - In crates/rer/src/relay.rs, forwarding an inspected MQTT packet records successful local transmission with DiagnosticStage::SendSucceeded without claiming downstream broker receipt.
+
+  - id: RER-F-060
+    order: 60
+    title: KISS TCP stream framing support
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-055]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 1 of 4 of one request. Implement RER-F-055 as a modular, zero-dependency KISS framing and AX.25 packet inspection feature for amateur radio, APRS, ground stations, and small-satellite telemetry. **Requirements** 1. Add ''FramingMode::Kiss'' to support KISS-over-TCP streams, handling fragmented reads, multiple frames, FEND delimiters, and escape sequences. 2. Parse AX.25 addresses, callsigns, SSIDs, digipeater paths, control fields, and PID where safely available. 3. Integrate KISS port, command type, frame classification, and address metadata into existing diagnostics. 4. Add comprehensive tests for valid frames, malformed escapes, truncated packets, oversized frames, and stream resynchronization. **Recommendations** - Enforce configurable frame-size limits and bounded buffering. Malformed frames must never crash or indefinitely stall the relay. - Keep passive inspection separate from KISS TNC control commands. Never transmit hardware configuration commands unless explicitly supported and authorized. - Make callsign filtering optional, with clear rules for frames that cannot be parsed. - Preserve transparent forwarding and distinguish malformed KISS framing from invalid AX.25 content. - Do not implement connected-mode AX.25, radio control, modem functionality, or APRS application decoding in this proposal. - Benchmark throughput and latency to ensure inspection introduces minimal overhead. **Acceptance Criteria:** KISS framing handles arbitrary TCP boundaries correctly; AX.25 metadata is extracted safely; malformed frames are handled predictably; diagnostics remain bounded and non-blocking; and existing relay behavior remains unchanged when inspection is disabled. Implement KISS framing first, then AX.25 parsing and diagnostics integration. This staged approach delivers practical packet-radio visibility while keeping RER lightweight and protocol-agnostic. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/framing.rs, reading from a TCP stream delivering a KISS frame fragmented across multiple 1-byte reads reassembles the complete unescaped frame matching the original transmitted payload bytes.
+      - In crates/rer/src/framing.rs, reading from a TCP stream delivering two concatenated KISS frames separated by FEND delimiter byte 0xC0 in a single read buffer yields the two frames individually.
+      - In crates/rer/src/framing.rs, reading from a TCP stream delivering an escaped sequence of 0xDB followed by 0xDC decodes byte 0xC0, and 0xDB followed by 0xDD decodes byte 0xDB.
+      - In crates/rer/src/framing.rs, reading a KISS frame containing escape byte 0xDB followed by an unexpected byte returns an io::ErrorKind::InvalidData error.
+      - In crates/rer/src/framing.rs, reading a KISS frame whose unescaped length exceeds the configured max_frame_size returns an io::ErrorKind::InvalidData error.
+      - In crates/rer/src/config.rs, configuring option framing with value kiss deserializes into FramingMode::Kiss.
+
+  - id: RER-F-061
+    order: 61
+    title: In-tree AX.25 packet header parser
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-060]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 2 of 4 of one request. Implement RER-F-055 as a modular, zero-dependency KISS framing and AX.25 packet inspection feature for amateur radio, APRS, ground stations, and small-satellite telemetry. **Requirements** 1. Add ''FramingMode::Kiss'' to support KISS-over-TCP streams, handling fragmented reads, multiple frames, FEND delimiters, and escape sequences. 2. Parse AX.25 addresses, callsigns, SSIDs, digipeater paths, control fields, and PID where safely available. 3. Integrate KISS port, command type, frame classification, and address metadata into existing diagnostics. 4. Add comprehensive tests for valid frames, malformed escapes, truncated packets, oversized frames, and stream resynchronization. **Recommendations** - Enforce configurable frame-size limits and bounded buffering. Malformed frames must never crash or indefinitely stall the relay. - Keep passive inspection separate from KISS TNC control commands. Never transmit hardware configuration commands unless explicitly supported and authorized. - Make callsign filtering optional, with clear rules for frames that cannot be parsed. - Preserve transparent forwarding and distinguish malformed KISS framing from invalid AX.25 content. - Do not implement connected-mode AX.25, radio control, modem functionality, or APRS application decoding in this proposal. - Benchmark throughput and latency to ensure inspection introduces minimal overhead. **Acceptance Criteria:** KISS framing handles arbitrary TCP boundaries correctly; AX.25 metadata is extracted safely; malformed frames are handled predictably; diagnostics remain bounded and non-blocking; and existing relay behavior remains unchanged when inspection is disabled. Implement KISS framing first, then AX.25 parsing and diagnostics integration. This staged approach delivers practical packet-radio visibility while keeping RER lightweight and protocol-agnostic. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/ax25.rs, parsing a 15-byte buffer containing standard 7-byte destination and 7-byte source address fields unshifts ASCII callsign characters by 1 bit and extracts destination callsign, source callsign, and SSIDs in range 0 to 15.
+      - In crates/rer/src/ax25.rs, parsing an address field with digipeater addresses extracts up to 8 repeater callsigns and identifies whether the repeated bit is set.
+      - In crates/rer/src/ax25.rs, parsing a frame with control byte 0x03 or 0x13 classifies the frame as Unnumbered Information and extracts the following protocol identifier byte.
+      - In crates/rer/src/ax25.rs, parsing an input buffer shorter than 15 bytes returns an error indicating a truncated packet.
+      - In crates/rer/src/ax25.rs, parsing an address field containing non-alphanumeric callsign characters returns a parse error without panicking.
+
+  - id: RER-F-062
+    order: 62
+    title: KISS configuration and AX.25 diagnostic event enrichment
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-061]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 3 of 4 of one request. Implement RER-F-055 as a modular, zero-dependency KISS framing and AX.25 packet inspection feature for amateur radio, APRS, ground stations, and small-satellite telemetry. **Requirements** 1. Add ''FramingMode::Kiss'' to support KISS-over-TCP streams, handling fragmented reads, multiple frames, FEND delimiters, and escape sequences. 2. Parse AX.25 addresses, callsigns, SSIDs, digipeater paths, control fields, and PID where safely available. 3. Integrate KISS port, command type, frame classification, and address metadata into existing diagnostics. 4. Add comprehensive tests for valid frames, malformed escapes, truncated packets, oversized frames, and stream resynchronization. **Recommendations** - Enforce configurable frame-size limits and bounded buffering. Malformed frames must never crash or indefinitely stall the relay. - Keep passive inspection separate from KISS TNC control commands. Never transmit hardware configuration commands unless explicitly supported and authorized. - Make callsign filtering optional, with clear rules for frames that cannot be parsed. - Preserve transparent forwarding and distinguish malformed KISS framing from invalid AX.25 content. - Do not implement connected-mode AX.25, radio control, modem functionality, or APRS application decoding in this proposal. - Benchmark throughput and latency to ensure inspection introduces minimal overhead. **Acceptance Criteria:** KISS framing handles arbitrary TCP boundaries correctly; AX.25 metadata is extracted safely; malformed frames are handled predictably; diagnostics remain bounded and non-blocking; and existing relay behavior remains unchanged when inspection is disabled. Implement KISS framing first, then AX.25 parsing and diagnostics integration. This staged approach delivers practical packet-radio visibility while keeping RER lightweight and protocol-agnostic. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - Deserializing a configuration YAML containing stream option kiss defaults field enabled to true and field inspect_ax25 to true.
+      - Running rer validate on a configuration with option kiss containing a port filter value greater than 15 returns a validation error reporting an invalid port number.
+      - In crates/rer/src/diagnostics.rs, serializing a DiagnosticEvent containing KISS port, KISS command, AX.25 source callsign, and destination callsign produces a JSON object containing the structured metadata fields.
+      - In crates/rer/src/diagnostics.rs, emitting a DiagnosticEvent with KISS metadata into a full DiagnosticBuffer drops the event without blocking or panicking.
+      - Deserializing a configuration YAML containing a stream without option kiss defaults to None and preserves existing configuration behavior.
+
+  - id: RER-F-063
+    order: 63
+    title: Passive KISS and AX.25 stream inspection and transparent relay forwarding
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-062]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 4 of 4 of one request. Implement RER-F-055 as a modular, zero-dependency KISS framing and AX.25 packet inspection feature for amateur radio, APRS, ground stations, and small-satellite telemetry. **Requirements** 1. Add ''FramingMode::Kiss'' to support KISS-over-TCP streams, handling fragmented reads, multiple frames, FEND delimiters, and escape sequences. 2. Parse AX.25 addresses, callsigns, SSIDs, digipeater paths, control fields, and PID where safely available. 3. Integrate KISS port, command type, frame classification, and address metadata into existing diagnostics. 4. Add comprehensive tests for valid frames, malformed escapes, truncated packets, oversized frames, and stream resynchronization. **Recommendations** - Enforce configurable frame-size limits and bounded buffering. Malformed frames must never crash or indefinitely stall the relay. - Keep passive inspection separate from KISS TNC control commands. Never transmit hardware configuration commands unless explicitly supported and authorized. - Make callsign filtering optional, with clear rules for frames that cannot be parsed. - Preserve transparent forwarding and distinguish malformed KISS framing from invalid AX.25 content. - Do not implement connected-mode AX.25, radio control, modem functionality, or APRS application decoding in this proposal. - Benchmark throughput and latency to ensure inspection introduces minimal overhead. **Acceptance Criteria:** KISS framing handles arbitrary TCP boundaries correctly; AX.25 metadata is extracted safely; malformed frames are handled predictably; diagnostics remain bounded and non-blocking; and existing relay behavior remains unchanged when inspection is disabled. Implement KISS framing first, then AX.25 parsing and diagnostics integration. This staged approach delivers practical packet-radio visibility while keeping RER lightweight and protocol-agnostic. Relevant code: crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/relay.rs, forwarding a KISS data frame on a stream with KISS inspection enabled forwards the payload unmodified to destination endpoints while recording AX.25 metadata in diagnostic events.
+      - In crates/rer/src/relay.rs, receiving a KISS frame with a port mismatch against the configured port filter drops the packet and increments dropped packet counters.
+      - In crates/rer/src/relay.rs, receiving a malformed AX.25 packet on an inspected stream drops the packet by default and increments dropped packet counters.
+      - In crates/rer/src/relay.rs, receiving a malformed AX.25 packet on an inspected stream configured with option passthrough_on_error forwards the payload unmodified to destination endpoints while recording a validation failure event.
+      - In crates/rer/src/relay.rs, forwarding traffic on a stream without KISS inspection configured delivers datagrams byte-identically without invoking KISS parsing overhead.
+
+  - id: RER-F-064
+    order: 64
+    title: Document author attribution and refresh milestone status in README
+    type: docs
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-034]
+    spec_refs: [§3, §7, §18, §21]
+    test_profile: standard
+    notes: 'Part 1 of 3 of one request. Refresh and update the documentation. README, USAGE, EXAMPLES, SPEC, ect. Include my name in the read me and a link to my website ronaldreeves.com Relevant code: Cargo.toml, README.md, crates/rer/tests/cli_tests.rs.'
+    acceptance:
+      - In README.md, searching for "ronaldreeves.com" returns at least 1 matching line linking to the project author website.
+      - In README.md, searching for "Ronald Edward Reeves Jr" returns at least 1 matching line identifying the author and copyright holder.
+      - In README.md, the Current Status section lists commands rer diagnose and rer replay alongside rer validate, rer inspect, rer run, rer test, rer status, rer health, rer streams, rer metrics, and rer version.
+      - In crates/rer/tests/cli_tests.rs, the test function test_cli_docs_acceptance_criteria asserts that README.md contains "ronaldreeves.com", "rer diagnose", and "rer replay".
+
+  - id: RER-F-065
+    order: 65
+    title: Update CLI usage guide for implemented commands and simulation subcommands
+    type: docs
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-064]
+    spec_refs: [§3, §7, §18, §21]
+    test_profile: standard
+    notes: 'Part 2 of 3 of one request. Refresh and update the documentation. README, USAGE, EXAMPLES, SPEC, ect. Include my name in the read me and a link to my website ronaldreeves.com Relevant code: Cargo.toml, README.md, crates/rer/tests/cli_tests.rs.'
+    acceptance:
+      - In docs/USAGE.md, a dedicated section documents rer diagnose with options --socket, --endpoint, --auth-token, --limit, --timeout, --json, and --format.
+      - In docs/USAGE.md, a dedicated section documents rer replay with options --capture, --destination, --transport, --speed, --max-rate, --pps, --json, and --format.
+      - In docs/USAGE.md, the simulation testing section documents rer test subcommands fault-injection with option --scenario, benchmark with option --json, and long-duration with option --duration.
+      - In docs/USAGE.md, rer capture is documented under planned roadmap commands with a note that it exits with status 1.
+      - In crates/rer/tests/cli_tests.rs, test_cli_docs_acceptance_criteria asserts that docs/USAGE.md contains option strings "--scenario", "--pps", "--max-rate", and subcommand names "fault-injection", "benchmark", and "long-duration".
+
+  - id: RER-F-066
+    order: 66
+    title: Document configuration examples and update specification attribution
+    type: docs
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-065]
+    spec_refs: [§3, §7, §18, §21]
+    test_profile: standard
+    notes: 'Part 3 of 3 of one request. Refresh and update the documentation. README, USAGE, EXAMPLES, SPEC, ect. Include my name in the read me and a link to my website ronaldreeves.com Relevant code: Cargo.toml, README.md, crates/rer/tests/cli_tests.rs.'
+    acceptance:
+      - In docs/CONFIGURATION.md, a dedicated section documents the 6 configuration examples minimal.yaml, paired_streams.yaml, fan_out.yaml, multi_instance.yaml, multi_interface.yaml, and management_auth.yaml.
+      - In docs/SPEC.md, Section 3 includes the project author name Ronald Edward Reeves Jr and a reference link to ronaldreeves.com.
+      - In README.md, the Documentation Index entry for docs/CONFIGURATION.md describes both YAML configuration syntax and the catalog of 6 configuration examples in the examples directory.
+      - In crates/rer/tests/cli_tests.rs, test_cli_docs_acceptance_criteria asserts that docs/CONFIGURATION.md contains the 6 example filenames "minimal.yaml", "paired_streams.yaml", "fan_out.yaml", "multi_instance.yaml", "multi_interface.yaml", and "management_auth.yaml".
+
+  - id: RER-F-067
+    order: 67
+    title: RTP and multicast IGMP research and integration proposal
+    type: research
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-055]
+    spec_refs: [§5, §8, §14]
+    test_profile: fast
+    notes: 'Research and create a proposal for adding RTP/Multicast (IGMP). Relevant code: docs/SPEC.md, crates/rer/src/config.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - A survey of RTP specification RFC 3550 and IGMP multicast protocol standards in docs/proposals details the 12-byte RTP fixed header, sequence numbers, timestamps, synchronization source identifiers, and IGMP membership report formats.
+      - A review of existing open-source RTP and multicast implementations in docs/proposals evaluates library licenses for compatibility with the Apache-2.0 license.
+      - An integration proposal in docs/proposals outlines modular stream inspection, multicast socket binding, and diagnostic events for crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, and crates/rer/src/relay.rs.
+      - The proposal document in docs/proposals explicitly states that full RTCP session control, RTSP streaming, media decoding, and multicast routing daemon functionality are not claimed.
+      - The proposal in docs/proposals identifies the smallest first implementation step for in-tree RTP fixed header parsing and sequence tracking.
+
+  - id: RER-F-068
+    order: 68
+    title: Modbus and DNP3 research and integration proposal
+    type: research
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-055]
+    spec_refs: [§5, §8, §14]
+    test_profile: fast
+    notes: 'Research and create a proposal for adding Modbus/DNP3. Relevant code: docs/SPEC.md, crates/rer/src/config.rs, crates/rer/src/framing.rs.'
+    acceptance:
+      - A survey of Modbus Application Protocol V1.1b3 and DNP3 IEEE 1815 specifications in docs/proposals details Modbus MBAP headers, function codes, DNP3 data link framing sync octets 0x0564, and transport control flags.
+      - A review of existing open-source Modbus and DNP3 implementations in docs/proposals evaluates library licenses for compatibility with the Apache-2.0 license.
+      - An integration proposal in docs/proposals outlines modular stream inspection, TCP framing, and diagnostic events for crates/rer/src/config.rs, crates/rer/src/framing.rs, crates/rer/src/diagnostics.rs, and crates/rer/src/relay.rs.
+      - The proposal document in docs/proposals explicitly states that full Modbus master or slave PLC emulation, DNP3 outstation state machines, and SCADA control execution are not claimed.
+      - The proposal in docs/proposals identifies the smallest first implementation step for in-tree Modbus MBAP header parsing and TCP length-based framing.
+
+  - id: RER-F-069
+    order: 69
+    title: QUIC research and integration proposal
+    type: research
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-055]
+    spec_refs: [§14, §8]
+    test_profile: fast
+    notes: 'Research and create a proposal for adding QUIC. Relevant code: docs/SPEC.md, Cargo.toml, crates/rer/src/config.rs.'
+    acceptance:
+      - A survey of the QUIC transport protocol specifications in docs/proposals details long and short header packet formats, Connection ID semantics, and TLS 1.3 handshake encapsulation.
+      - A review of existing open-source QUIC implementations in docs/proposals evaluates license terms for compatibility with the Apache-2.0 license.
+      - An integration proposal in docs/proposals outlines modular stream inspection and diagnostic events for crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, and crates/rer/src/relay.rs.
+      - The proposal document in docs/proposals explicitly states that full QUIC endpoint termination, TLS decryption, and stateful congestion control are not claimed.
+      - The proposal in docs/proposals identifies the smallest first implementation step for in-tree QUIC packet header parsing and Connection ID extraction.
+
+  - id: RER-F-070
+    order: 70
+    title: In-tree RTP packet header parser and sequence tracker
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-067]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 1 of 4 of one request. Implement RER-F-067 as a modular RTP inspection and IP multicast feature while preserving RER''s lightweight, transparent relay architecture. Requirements Add a zero-dependency RTP parser supporting version, payload type, marker, sequence number, timestamp, SSRC, CSRC lists, and header extensions. Add IPv4/IPv6 multicast membership, configurable interfaces, and egress settings using existing socket APIs. Integrate sequence tracking and multicast status with existing non-blocking diagnostics. Test malformed headers, extensions, sequence rollover, multicast configuration, and forwarding integrity. Recommendations Implement RTP inspection first, followed by multicast support as a separate stage. Distinguish sequence gaps from confirmed packet loss; account for reordering, duplicates, and rollover. Validate all header lengths, CSRC counts, extensions, and padding before accessing packet contents. Document platform-specific multicast limitations and support source-specific multicast only where practical. Make TTL/hop limits, interface selection, and loopback configurable. Preserve packets byte-for-byte. Keep RTCP session management, RTSP, media decoding, and routing-daemon functionality out of scope. Avoid unnecessary dependencies and maintain license compatibility. Acceptance Criteria: Inspection is opt-in, malformed packets cannot crash the relay, diagnostics remain bounded and non-blocking, multicast membership is managed correctly, and existing unicast behavior remains unchanged. Implement the parser and tests first, then multicast support and platform-specific integration tests. This adds valuable real-time stream diagnostics without expanding RER into a media server. Relevant code: crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, docs/SPEC.md.'
+    acceptance:
+      - In crates/rer/src/rtp.rs, parsing a 12-byte buffer with version 2, payload type 96, sequence number 1000, timestamp 160000, and SSRC 0x12345678 returns an RtpHeader with matching field values.
+      - In crates/rer/src/rtp.rs, parsing a buffer shorter than 12 bytes returns an error indicating a truncated header.
+      - In crates/rer/src/rtp.rs, parsing a buffer with version field set to 0, 1, or 3 returns an error indicating an unsupported version.
+      - In crates/rer/src/rtp.rs, parsing a buffer declaring a CSRC count of 2 but containing fewer than 8 bytes of CSRC data returns an error indicating a truncated CSRC list.
+      - In crates/rer/src/rtp.rs, parsing a buffer with extension flag set and a valid 4-byte extension header extracts the extension profile identifier and extension data bytes.
+      - In crates/rer/src/rtp.rs, sequence tracking receiving sequence number 0 immediately following sequence number 65535 records a sequence rollover event without reporting packet loss.
+
+  - id: RER-F-071
+    order: 71
+    title: RTP stream configuration and relay inspection diagnostics
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-070]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 2 of 4. RER-F-070 (the RTP header parser and sequence tracker in crates/rer/src/rtp.rs) is merged; do not write or change the parser. Multicast is RER-F-072 and the integration tests and platform documentation are RER-F-073: leave both out. This task only wires RTP inspection into the relay, and the closest existing example is MAVLink: copy its shape. In config.rs add an optional rtp section on StreamConfig next to mavlink, as RtpConfig with enabled (default true), payload_type (optional, valid 0 to 127), track_sequences (default true) and passthrough_on_error (default false), and check it in Config::validate with a ValidationError like the other per-stream checks. In relay.rs add process_rtp_ingress beside process_mavlink_ingress: it parses the datagram with the rtp module (evaluate_rtp_header and RtpSequenceTracker), a datagram that fails validation is dropped, counted in StreamStats drops_validation and reported as a validation failure event, or forwarded unmodified when passthrough_on_error is true. In diagnostics.rs add the RTP fields (sequence number, payload type, SSRC, timestamp, marker) to DiagnosticEvent, following how SrtInspection becomes a DiagnosticEvent, adding a DiagnosticStage variant if needed. Inspection is opt-in: a stream with no rtp section behaves exactly as before. Forwarded datagrams stay byte for byte, and diagnostics stay bounded and non-blocking. Out of scope: RTCP, RTSP, media decoding. Relevant code: crates/rer/src/config.rs, crates/rer/src/relay.rs, crates/rer/src/diagnostics.rs, crates/rer/src/rtp.rs.'
+    acceptance:
+      - In crates/rer/src/config.rs, deserializing a YAML configuration with an rtp mapping on a stream populates RtpConfig with default enabled set to true.
+      - In crates/rer/src/config.rs, calling validate on a Config containing an RtpConfig with payload_type value 128 returns a ValidationError reporting an invalid payload type.
+      - In crates/rer/src/relay.rs, calling process_rtp_ingress with an invalid 4-byte datagram payload drops the datagram and increments drops_validation on StreamStats.
+      - In crates/rer/src/relay.rs, calling process_rtp_ingress with an invalid datagram on a stream where passthrough_on_error is true forwards the datagram payload unmodified and records a validation failure event.
+      - In crates/rer/src/diagnostics.rs, serializing a DiagnosticEvent containing RTP sequence number 1000 and payload type 96 produces a JSON object containing the structured RTP metadata fields.
+
+  - id: RER-F-072
+    order: 72
+    title: IPv4 and IPv6 multicast socket membership and egress configuration
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-071]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 3 of 4 of one request. Implement RER-F-067 as a modular RTP inspection and IP multicast feature while preserving RER''s lightweight, transparent relay architecture. Requirements Add a zero-dependency RTP parser supporting version, payload type, marker, sequence number, timestamp, SSRC, CSRC lists, and header extensions. Add IPv4/IPv6 multicast membership, configurable interfaces, and egress settings using existing socket APIs. Integrate sequence tracking and multicast status with existing non-blocking diagnostics. Test malformed headers, extensions, sequence rollover, multicast configuration, and forwarding integrity. Recommendations Implement RTP inspection first, followed by multicast support as a separate stage. Distinguish sequence gaps from confirmed packet loss; account for reordering, duplicates, and rollover. Validate all header lengths, CSRC counts, extensions, and padding before accessing packet contents. Document platform-specific multicast limitations and support source-specific multicast only where practical. Make TTL/hop limits, interface selection, and loopback configurable. Preserve packets byte-for-byte. Keep RTCP session management, RTSP, media decoding, and routing-daemon functionality out of scope. Avoid unnecessary dependencies and maintain license compatibility. Acceptance Criteria: Inspection is opt-in, malformed packets cannot crash the relay, diagnostics remain bounded and non-blocking, multicast membership is managed correctly, and existing unicast behavior remains unchanged. Implement the parser and tests first, then multicast support and platform-specific integration tests. This adds valuable real-time stream diagnostics without expanding RER into a media server. Relevant code: crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, docs/SPEC.md.'
+    acceptance:
+      - In crates/rer/src/config.rs, calling validate on a Config where an endpoint with transport set to TransportType::Tcp specifies a multicast address returns a ValidationError rejecting multicast over TCP.
+      - In crates/rer/src/config.rs, calling validate on a Config containing a MulticastConfig with a ttl value of 0 returns a ValidationError rejecting an out-of-range TTL.
+      - In crates/rer/src/relay.rs, calling bind_udp_socket with IPv4 multicast address 239.255.0.1 joins the multicast group on the specified interface using join_multicast_v4.
+      - In crates/rer/src/relay.rs, calling bind_udp_socket with IPv6 multicast address ff02::1 joins the multicast group on the interface using join_multicast_v6.
+      - In crates/rer/src/relay.rs, forwarding a datagram to an IPv4 multicast destination endpoint applies the configured multicast time-to-live to the egress socket while preserving datagram payload bytes.
+
+  - id: RER-F-073
+    order: 73
+    title: RTP and multicast integration tests and platform documentation
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-072]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 4 of 4 of one request. Implement RER-F-067 as a modular RTP inspection and IP multicast feature while preserving RER''s lightweight, transparent relay architecture. Requirements Add a zero-dependency RTP parser supporting version, payload type, marker, sequence number, timestamp, SSRC, CSRC lists, and header extensions. Add IPv4/IPv6 multicast membership, configurable interfaces, and egress settings using existing socket APIs. Integrate sequence tracking and multicast status with existing non-blocking diagnostics. Test malformed headers, extensions, sequence rollover, multicast configuration, and forwarding integrity. Recommendations Implement RTP inspection first, followed by multicast support as a separate stage. Distinguish sequence gaps from confirmed packet loss; account for reordering, duplicates, and rollover. Validate all header lengths, CSRC counts, extensions, and padding before accessing packet contents. Document platform-specific multicast limitations and support source-specific multicast only where practical. Make TTL/hop limits, interface selection, and loopback configurable. Preserve packets byte-for-byte. Keep RTCP session management, RTSP, media decoding, and routing-daemon functionality out of scope. Avoid unnecessary dependencies and maintain license compatibility. Acceptance Criteria: Inspection is opt-in, malformed packets cannot crash the relay, diagnostics remain bounded and non-blocking, multicast membership is managed correctly, and existing unicast behavior remains unchanged. Implement the parser and tests first, then multicast support and platform-specific integration tests. This adds valuable real-time stream diagnostics without expanding RER into a media server. Relevant code: crates/rer/src/config.rs, crates/rer/src/diagnostics.rs, docs/SPEC.md.'
+    acceptance:
+      - In crates/rer/tests/rtp_multicast_integration_tests.rs, forwarding 100 consecutive RTP datagrams across a relay stream verifies that the destination receives the exact payload bytes of the transmitted packets.
+      - In crates/rer/tests/rtp_multicast_integration_tests.rs, streaming RTP packets through sequence number 65535 to sequence number 0 verifies that sequence rollover is tracked without incrementing gap counters.
+      - In crates/rer/tests/rtp_multicast_integration_tests.rs, sending a truncated 8-byte datagram to a stream with RTP inspection enabled verifies that the packet is dropped and not delivered to the destination.
+      - In crates/rer/tests/rtp_multicast_integration_tests.rs, sending a truncated 8-byte datagram to an inspected stream configured with passthrough_on_error set to true forwards the datagram to the destination.
+      - In PLATFORM_SUPPORT.md, a dedicated section documents operating system multicast limitations including Source-Specific Multicast kernel support and container loopback multicast constraints.
+
+  - id: RER-F-074
+    order: 74
+    title: In-tree Modbus TCP header parser and stream framing
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-068]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 1 of 4 of one request. Implement RER-F-068 as a modular, zero-dependency Modbus TCP and DNP3 framing and inspection feature, preserving RER''s role as a transparent engineering relay. Requirements Add Modbus TCP MBAP framing with length validation, transaction IDs, unit IDs, function codes, and exception detection. Add DNP3 FT3 framing with sync detection, CRC validation, station addresses, control flags, and transport/application metadata. Integrate optional address/function-code filtering and diagnostics with existing configuration and relay pipelines. Add comprehensive tests for malformed frames, partial TCP reads, CRC failures, sequence rollover, filtering, and graceful shutdown. Recommendations Implement Modbus TCP framing first as the smallest independently testable milestone. Restrict initial Modbus support to standard MBAP encapsulation; consider RTU-over-TCP separately. Inspect DNP3 link frames independently initially. Defer application-fragment reassembly until a clear diagnostic requirement justifies its buffering complexity. On DNP3 corruption, use bounded byte-by-byte resynchronization with strict size limits and diagnostic counters rather than immediately terminating every connection. Start with explicit address/function-code allowlists; defer range and wildcard syntax. Keep configurations consistent with existing top-level protocol configuration patterns. Preserve zero external dependencies, bounded memory, and byte-for-byte forwarding. Never execute SCADA commands or emulate PLCs. Acceptance Criteria: Framing handles TCP fragmentation correctly, malformed input cannot crash the relay, CRC and length validation are tested, filtering is predictable, and existing relay behavior remains unchanged when inspection is disabled. Implement Modbus first, followed by DNP3 framing, CRC validation, diagnostics, and filtering. This staged approach adds valuable industrial telemetry visibility without turning RER into a SCADA controller. Relevant code: crates/rer/src/framing.rs, crates/rer/src/config.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/modbus.rs, parsing a 7-octet MBAP header with transaction ID 1, protocol ID 0, length 6, unit ID 1, and function code 3 returns an MbapHeader with matching fields.
+      - In crates/rer/src/modbus.rs, parsing an MBAP header with a protocol ID other than 0 returns an error rejecting invalid protocol identifiers.
+      - In crates/rer/src/modbus.rs, parsing an MBAP header declaring a length less than 2 or greater than 254 returns an error indicating an out-of-range length field.
+      - In crates/rer/src/modbus.rs, parsing a frame with function code 0x83 and exception code 0x02 identifies an exception response with illegal data address.
+      - In crates/rer/src/framing.rs, reading a Modbus frame fragmented across multiple 1-byte reads reassembles the complete frame matching the transmitted payload bytes.
+      - In crates/rer/src/framing.rs, reading a Modbus frame declaring a length exceeding max_frame_size returns an invalid data error without allocating the declared length.
+
+  - id: RER-F-075
+    order: 75
+    title: In-tree DNP3 FT3 stream framing and CRC validation
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-074]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 2 of 4 of one request. Implement RER-F-068 as a modular, zero-dependency Modbus TCP and DNP3 framing and inspection feature, preserving RER''s role as a transparent engineering relay. Requirements Add Modbus TCP MBAP framing with length validation, transaction IDs, unit IDs, function codes, and exception detection. Add DNP3 FT3 framing with sync detection, CRC validation, station addresses, control flags, and transport/application metadata. Integrate optional address/function-code filtering and diagnostics with existing configuration and relay pipelines. Add comprehensive tests for malformed frames, partial TCP reads, CRC failures, sequence rollover, filtering, and graceful shutdown. Recommendations Implement Modbus TCP framing first as the smallest independently testable milestone. Restrict initial Modbus support to standard MBAP encapsulation; consider RTU-over-TCP separately. Inspect DNP3 link frames independently initially. Defer application-fragment reassembly until a clear diagnostic requirement justifies its buffering complexity. On DNP3 corruption, use bounded byte-by-byte resynchronization with strict size limits and diagnostic counters rather than immediately terminating every connection. Start with explicit address/function-code allowlists; defer range and wildcard syntax. Keep configurations consistent with existing top-level protocol configuration patterns. Preserve zero external dependencies, bounded memory, and byte-for-byte forwarding. Never execute SCADA commands or emulate PLCs. Acceptance Criteria: Framing handles TCP fragmentation correctly, malformed input cannot crash the relay, CRC and length validation are tested, filtering is predictable, and existing relay behavior remains unchanged when inspection is disabled. Implement Modbus first, followed by DNP3 framing, CRC validation, diagnostics, and filtering. This staged approach adds valuable industrial telemetry visibility without turning RER into a SCADA controller. Relevant code: crates/rer/src/framing.rs, crates/rer/src/config.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/dnp3.rs, parsing a 10-octet FT3 header with sync octets 0x05 and 0x64, length 5, control 0xC0, destination address 1, and source address 2 validates the header CRC and extracts the link header fields.
+      - In crates/rer/src/dnp3.rs, calculating the 16-bit CRC over an 8-octet header using polynomial 0xA653 with inverted output produces the matching expected CRC value.
+      - In crates/rer/src/dnp3.rs, parsing a frame with an invalid header CRC returns an error indicating CRC verification failure.
+      - In crates/rer/src/dnp3.rs, parsing an FT3 user data block containing transport control octet 0xC0 extracts first segment flag FIR, final segment flag FIN, and transport sequence number 0.
+      - In crates/rer/src/framing.rs, reading from a TCP stream containing leading noise bytes before sync octets 0x05 and 0x64 scans through up to a bounded limit to synchronize on the valid FT3 frame.
+      - In crates/rer/src/framing.rs, reading a DNP3 frame declaring a length exceeding max_frame_size returns an invalid data error without allocating the declared frame size.
+
+  - id: RER-F-076
+    order: 76
+    title: Modbus and DNP3 stream configuration models and diagnostic telemetry
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-075]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 3 of 4 of one request. Implement RER-F-068 as a modular, zero-dependency Modbus TCP and DNP3 framing and inspection feature, preserving RER''s role as a transparent engineering relay. Requirements Add Modbus TCP MBAP framing with length validation, transaction IDs, unit IDs, function codes, and exception detection. Add DNP3 FT3 framing with sync detection, CRC validation, station addresses, control flags, and transport/application metadata. Integrate optional address/function-code filtering and diagnostics with existing configuration and relay pipelines. Add comprehensive tests for malformed frames, partial TCP reads, CRC failures, sequence rollover, filtering, and graceful shutdown. Recommendations Implement Modbus TCP framing first as the smallest independently testable milestone. Restrict initial Modbus support to standard MBAP encapsulation; consider RTU-over-TCP separately. Inspect DNP3 link frames independently initially. Defer application-fragment reassembly until a clear diagnostic requirement justifies its buffering complexity. On DNP3 corruption, use bounded byte-by-byte resynchronization with strict size limits and diagnostic counters rather than immediately terminating every connection. Start with explicit address/function-code allowlists; defer range and wildcard syntax. Keep configurations consistent with existing top-level protocol configuration patterns. Preserve zero external dependencies, bounded memory, and byte-for-byte forwarding. Never execute SCADA commands or emulate PLCs. Acceptance Criteria: Framing handles TCP fragmentation correctly, malformed input cannot crash the relay, CRC and length validation are tested, filtering is predictable, and existing relay behavior remains unchanged when inspection is disabled. Implement Modbus first, followed by DNP3 framing, CRC validation, diagnostics, and filtering. This staged approach adds valuable industrial telemetry visibility without turning RER into a SCADA controller. Relevant code: crates/rer/src/framing.rs, crates/rer/src/config.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/config.rs, deserializing a stream configuration YAML containing option modbus produces a ModbusConfig with enabled set to true.
+      - In crates/rer/src/config.rs, deserializing a stream configuration YAML containing option dnp3 produces a Dnp3Config with validate_crc set to true.
+      - In crates/rer/src/config.rs, validating a configuration where option modbus contains a function code greater than 127 returns a validation error reporting an invalid function code.
+      - In crates/rer/src/diagnostics.rs, serializing a DiagnosticEvent containing Modbus transaction ID, unit ID, and function code produces a JSON object containing the structured Modbus metadata fields.
+      - In crates/rer/src/diagnostics.rs, serializing a DiagnosticEvent containing DNP3 source address, destination address, and control function produces a JSON object containing the structured DNP3 metadata fields.
+      - In crates/rer/src/diagnostics.rs, emitting a DiagnosticEvent with Modbus metadata into a full DiagnosticBuffer drops the event without blocking or panicking.
+
+  - id: RER-F-077
+    order: 77
+    title: Modbus and DNP3 relay forwarding integration and ingress filtering
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-076]
+    spec_refs: [§5, §8, §14]
+    test_profile: standard
+    notes: 'Part 4 of 4 of one request. Implement RER-F-068 as a modular, zero-dependency Modbus TCP and DNP3 framing and inspection feature, preserving RER''s role as a transparent engineering relay. Requirements Add Modbus TCP MBAP framing with length validation, transaction IDs, unit IDs, function codes, and exception detection. Add DNP3 FT3 framing with sync detection, CRC validation, station addresses, control flags, and transport/application metadata. Integrate optional address/function-code filtering and diagnostics with existing configuration and relay pipelines. Add comprehensive tests for malformed frames, partial TCP reads, CRC failures, sequence rollover, filtering, and graceful shutdown. Recommendations Implement Modbus TCP framing first as the smallest independently testable milestone. Restrict initial Modbus support to standard MBAP encapsulation; consider RTU-over-TCP separately. Inspect DNP3 link frames independently initially. Defer application-fragment reassembly until a clear diagnostic requirement justifies its buffering complexity. On DNP3 corruption, use bounded byte-by-byte resynchronization with strict size limits and diagnostic counters rather than immediately terminating every connection. Start with explicit address/function-code allowlists; defer range and wildcard syntax. Keep configurations consistent with existing top-level protocol configuration patterns. Preserve zero external dependencies, bounded memory, and byte-for-byte forwarding. Never execute SCADA commands or emulate PLCs. Acceptance Criteria: Framing handles TCP fragmentation correctly, malformed input cannot crash the relay, CRC and length validation are tested, filtering is predictable, and existing relay behavior remains unchanged when inspection is disabled. Implement Modbus first, followed by DNP3 framing, CRC validation, diagnostics, and filtering. This staged approach adds valuable industrial telemetry visibility without turning RER into a SCADA controller. Relevant code: crates/rer/src/framing.rs, crates/rer/src/config.rs, crates/rer/src/diagnostics.rs.'
+    acceptance:
+      - In crates/rer/src/relay.rs, forwarding a valid Modbus TCP packet on a stream with Modbus inspection enabled transmits the payload unmodified to destination endpoints while recording Modbus metadata in diagnostic events.
+      - In crates/rer/src/relay.rs, receiving a Modbus packet with a unit ID not matching the configured unit ID allowlist drops the packet and increments dropped packet counters.
+      - In crates/rer/src/relay.rs, receiving a malformed Modbus packet on an inspected stream drops the packet by default and increments dropped packet counters.
+      - In crates/rer/src/relay.rs, receiving a malformed Modbus packet on an inspected stream configured with option passthrough_on_error forwards the payload unmodified to destination endpoints while recording a validation failure event.
+      - In crates/rer/src/relay.rs, receiving a DNP3 packet with a destination address not matching the configured destination allowlist drops the packet and increments dropped packet counters.
+      - In crates/rer/src/relay.rs, forwarding traffic on a stream without industrial protocol inspection configured delivers datagrams byte-identically without invoking Modbus or DNP3 parsing overhead.
+
+  - id: RER-F-078
+    order: 78
+    title: In-tree QUIC packet header parser and variable-length integer codec
+    type: feature
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-069]
+    spec_refs: [§8, §14]
+    test_profile: fast
+    notes: 'Part 1 of 3 of one request. Implement RER-F-069 as a modular, zero-dependency QUIC packet inspection feature, preserving RER''s transparent UDP relay architecture. Requirements Parse QUIC long headers to extract version, packet type, Destination Connection ID (DCID), and Source Connection ID (SCID). Detect Version Negotiation packets and validate header lengths. Support short-header inspection only when the expected DCID length is explicitly configured. Integrate structured QUIC metadata and parse status into existing diagnostics. Add optional filtering by connection ID, version, and packet type, with explicit malformed-packet handling. Recommendations Keep inspection opt-in and forward packets byte-for-byte when permitted. Default to forwarding malformed or unrecognized datagrams with diagnostic warnings; dropping should require explicit configuration. Do not claim to inspect encrypted payloads or recover protected packet numbers. Short-header bits are protected by header protection, limiting what passive inspection can reliably determine. Treat connection IDs as sensitive metadata; provide redaction options and avoid logging unnecessarily. Enforce strict bounds checking, validate hexadecimal configuration, and prevent malformed packets from causing panics or excessive processing. Keep QUIC termination, TLS decryption, stream reassembly, and active connection management out of scope. Acceptance Criteria: Zero new dependencies, bounded processing, correct long-header parsing, configurable short-header DCID extraction, accurate diagnostics, and unchanged forwarding when inspection is disabled. Implement the parser and unit tests first, then diagnostics and filtering. This adds useful visibility into modern encrypted UDP traffic without turning RER into a QUIC endpoint. Relevant code: FEATURES.yaml, docs/proposals/RER-F-069.md, docs/SPEC.md.'
+    acceptance:
+      - In crates/rer/src/quic.rs, decoding a QUIC variable-length integer from byte buffer [0x40, 0x25] returns a decoded value of 37 and 2 bytes consumed.
+      - In crates/rer/src/quic.rs, parsing a Long Header packet with first byte 0xC0, 32-bit version 0x00000001, an 8-byte Destination Connection ID, and an 8-byte Source Connection ID returns decoded packet type Initial, version 1, and the extracted connection identifiers.
+      - In crates/rer/src/quic.rs, parsing a Long Header packet with first byte 0x80 and 32-bit version 0x00000000 returns decoded packet type Version Negotiation and extracts the list of supported 32-bit versions.
+      - In crates/rer/src/quic.rs, parsing a Short Header packet with first byte 0x40 when expected Destination Connection ID length is configured to 8 bytes returns decoded packet type Short and extracts the 8-byte Destination Connection ID.
+      - In crates/rer/src/quic.rs, parsing a Short Header packet with first byte 0x40 when expected Destination Connection ID length is not configured returns decoded packet type Short without extracting a Destination Connection ID.
+      - In crates/rer/src/quic.rs, parsing a Long Header packet declaring a Destination Connection ID length of 21 bytes returns an error rejecting connection identifiers exceeding 20 bytes.
+
+  - id: RER-F-079
+    order: 79
+    title: QUIC stream configuration model and diagnostic event telemetry
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-078]
+    spec_refs: [§8, §14]
+    test_profile: standard
+    notes: 'Part 2 of 3 of one request. Implement RER-F-069 as a modular, zero-dependency QUIC packet inspection feature, preserving RER''s transparent UDP relay architecture. Requirements Parse QUIC long headers to extract version, packet type, Destination Connection ID (DCID), and Source Connection ID (SCID). Detect Version Negotiation packets and validate header lengths. Support short-header inspection only when the expected DCID length is explicitly configured. Integrate structured QUIC metadata and parse status into existing diagnostics. Add optional filtering by connection ID, version, and packet type, with explicit malformed-packet handling. Recommendations Keep inspection opt-in and forward packets byte-for-byte when permitted. Default to forwarding malformed or unrecognized datagrams with diagnostic warnings; dropping should require explicit configuration. Do not claim to inspect encrypted payloads or recover protected packet numbers. Short-header bits are protected by header protection, limiting what passive inspection can reliably determine. Treat connection IDs as sensitive metadata; provide redaction options and avoid logging unnecessarily. Enforce strict bounds checking, validate hexadecimal configuration, and prevent malformed packets from causing panics or excessive processing. Keep QUIC termination, TLS decryption, stream reassembly, and active connection management out of scope. Acceptance Criteria: Zero new dependencies, bounded processing, correct long-header parsing, configurable short-header DCID extraction, accurate diagnostics, and unchanged forwarding when inspection is disabled. Implement the parser and unit tests first, then diagnostics and filtering. This adds useful visibility into modern encrypted UDP traffic without turning RER into a QUIC endpoint. Relevant code: FEATURES.yaml, docs/proposals/RER-F-069.md, docs/SPEC.md.'
+    acceptance:
+      - In crates/rer/src/config.rs, configuring option quic deserializes into QuicConfig with default inspection settings.
+      - In crates/rer/src/config.rs, configuring option fixed_short_dcid_len with value 21 returns a configuration validation error rejecting lengths exceeding 20 bytes.
+      - In crates/rer/src/config.rs, configuring option filter_connection_ids with a non-hexadecimal string returns a configuration validation error.
+      - In crates/rer/src/config.rs, configuring option quic on a stream whose source transport is TCP returns a configuration validation error requiring UDP transport.
+      - In crates/rer/src/diagnostics.rs, serializing a DiagnosticEvent populated with QUIC packet type Initial, version 1, and Destination Connection ID emits a JSON object containing the structured QUIC metadata fields.
+      - In crates/rer/src/diagnostics.rs, serializing a DiagnosticEvent when option redact_connection_ids is enabled redacts connection identifier strings in the emitted diagnostic event.
+
+  - id: RER-F-080
+    order: 80
+    title: QUIC UDP relay forwarding integration and policy filtering
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    approvals_required: []
+    depends_on: [RER-F-079]
+    spec_refs: [§8, §14]
+    test_profile: standard
+    notes: 'Part 3 of 3 of one request. Implement RER-F-069 as a modular, zero-dependency QUIC packet inspection feature, preserving RER''s transparent UDP relay architecture. Requirements Parse QUIC long headers to extract version, packet type, Destination Connection ID (DCID), and Source Connection ID (SCID). Detect Version Negotiation packets and validate header lengths. Support short-header inspection only when the expected DCID length is explicitly configured. Integrate structured QUIC metadata and parse status into existing diagnostics. Add optional filtering by connection ID, version, and packet type, with explicit malformed-packet handling. Recommendations Keep inspection opt-in and forward packets byte-for-byte when permitted. Default to forwarding malformed or unrecognized datagrams with diagnostic warnings; dropping should require explicit configuration. Do not claim to inspect encrypted payloads or recover protected packet numbers. Short-header bits are protected by header protection, limiting what passive inspection can reliably determine. Treat connection IDs as sensitive metadata; provide redaction options and avoid logging unnecessarily. Enforce strict bounds checking, validate hexadecimal configuration, and prevent malformed packets from causing panics or excessive processing. Keep QUIC termination, TLS decryption, stream reassembly, and active connection management out of scope. Acceptance Criteria: Zero new dependencies, bounded processing, correct long-header parsing, configurable short-header DCID extraction, accurate diagnostics, and unchanged forwarding when inspection is disabled. Implement the parser and unit tests first, then diagnostics and filtering. This adds useful visibility into modern encrypted UDP traffic without turning RER into a QUIC endpoint. Relevant code: FEATURES.yaml, docs/proposals/RER-F-069.md, docs/SPEC.md.'
+    acceptance:
+      - In crates/rer/src/relay.rs, forwarding a valid QUIC Initial packet on a UDP stream with QUIC inspection enabled transmits the datagram unmodified to destination endpoints while recording packet type Initial and connection identifiers in diagnostic events.
+      - In crates/rer/src/relay.rs, receiving a malformed QUIC packet on an inspected UDP stream drops the datagram by default, increments dropped packet counters, and emits a dropped diagnostic event.
+      - In crates/rer/src/relay.rs, receiving a malformed QUIC packet on an inspected UDP stream when passthrough on error is configured forwards the datagram unmodified to destination endpoints while emitting a diagnostic warning event.
+      - In crates/rer/src/relay.rs, receiving a QUIC packet whose Destination Connection ID does not match any entry in the configured Connection ID allowlist drops the datagram and records a filtering drop event.
+      - In crates/rer/src/relay.rs, forwarding UDP datagrams on a stream without QUIC inspection enabled transmits datagrams byte-for-byte without invoking QUIC parsing.
+
+  - id: RER-T-001
+    kind: track
+    order: 101
+    title: Simulation harness grows with every networking feature
+    type: test
+    spec_refs: ["§13", "§20"]
+    notes: Every networking task from RER-F-003 onward adds harness scenarios and regression tests.
+
+  - id: RER-T-002
+    kind: track
+    order: 102
+    title: Documentation and project state stay in sync with behavior
+    type: docs
+    spec_refs: ["§18", "§21"]
+    notes: Every task updates docs, FEATURES.yaml status and KNOWN_ISSUES.md with linked evidence.
