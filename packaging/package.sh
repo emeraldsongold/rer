@@ -9,7 +9,7 @@ if [ -z "${VERSION}" ]; then
     VERSION=$(grep -E '^version\s*=' "${REPO_ROOT}/Cargo.toml" | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
 fi
 if [ -z "${VERSION}" ]; then
-    VERSION="0.1.0"
+    VERSION="0.1.1"
 fi
 
 TARGET_ARCH="${TARGET_ARCH:-x86_64}"

@@ -19,7 +19,7 @@ Build with Docker Buildx:
 ```bash
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  -t ghcr.io/emeraldsongold/rer:0.1.0 \
+  -t ghcr.io/emeraldsongold/rer:0.1.1 \
   -f deploy/docker/Dockerfile \
   .
 ```
@@ -36,7 +36,7 @@ docker run -d \
   -v /path/to/rer.yaml:/etc/rer/rer.yaml:ro \
   -v rer-state:/var/lib/rer \
   -p 5000:5000/udp \
-  ghcr.io/emeraldsongold/rer:0.1.0
+  ghcr.io/emeraldsongold/rer:0.1.1
 ```
 
 ## Security Verification (SBOM and Vulnerability Scan)
@@ -49,5 +49,5 @@ Free and open-source tooling is used for security auditing:
 Run the scan script:
 
 ```bash
-./deploy/docker/generate-sbom-and-scan.sh ghcr.io/emeraldsongold/rer:0.1.0
+./deploy/docker/generate-sbom-and-scan.sh ghcr.io/emeraldsongold/rer:0.1.1
 ```

@@ -1,0 +1,119 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version tag to validate (e.g. v0.1.1) for dry-run verification"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: version
+        name: Verify version sync and tag
+        run: |
+          ./scripts/sync-version.sh --check
+          VERSION=$(grep -E '^version\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          EXPECTED_TAG="v${VERSION}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            ACTUAL_TAG="${GITHUB_REF#refs/tags/}"
+            if [ "${ACTUAL_TAG}" != "${EXPECTED_TAG}" ]; then
+              echo "Tag ${ACTUAL_TAG} does not match Cargo.toml version ${EXPECTED_TAG}" >&2
+              exit 1
+            fi
+          elif [ -n "${{ inputs.tag }}" ] && [ "${{ inputs.tag }}" != "${EXPECTED_TAG}" ]; then
+            echo "Input tag ${{ inputs.tag }} does not match Cargo.toml version ${EXPECTED_TAG}" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${EXPECTED_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version && cargo --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('rust-toolchain*', 'Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-
+
+      - name: Run test suite
+        run: cargo test --all-features --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin rer
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev rpm
+
+      - name: Build release packages
+        run: |
+          ./packaging/package.sh --arch x86_64 --bin target/release/rer --out-dir dist
+          ls -la dist
+
+      - name: Validate Docker build
+        run: docker build -f deploy/docker/Dockerfile -t "rer-release-check:${{ steps.version.outputs.version }}" .
+
+      - name: Validate Helm chart
+        run: |
+          if command -v helm >/dev/null 2>&1; then
+            helm lint deploy/helm/rer
+            helm template rer deploy/helm/rer >/dev/null
+          else
+            echo "helm not installed on runner; skipping helm lint"
+          fi
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          retention-days: 14
+
+  draft-release:
+    needs: build-and-package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.build-and-package.outputs.tag }}"
+          gh release create "${TAG}" dist/* \
+            --draft \
+            --title "RER ${TAG}" \
+            --generate-notes

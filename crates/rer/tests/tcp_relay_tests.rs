@@ -529,6 +529,19 @@ instances:
         "All packets sent during outage must arrive after reconnect"
     );
 
+    let stats_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while relay
+        .stream_stats("s-mid")
+        .map(|s| s.forwarded_packets)
+        .unwrap_or(0)
+        < 6
+    {
+        if std::time::Instant::now() >= stats_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
     let stats = relay.stream_stats("s-mid").expect("stats");
     assert_eq!(stats.forwarded_packets, 6);
     assert!(stats.destination_errors > 0);

@@ -23,7 +23,7 @@ FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-slim-bookworm AS builder
 
 ARG TARGETARCH
 ARG TARGETOS
-ARG VERSION=0.1.0
+ARG VERSION=0.1.1
 
 WORKDIR /build
 
@@ -47,7 +47,7 @@ RUN cargo build --release --locked --package rer
 # ============================================================================
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 
-ARG VERSION=0.1.0
+ARG VERSION=0.1.1
 
 # OCI standard annotations and version metadata (SPEC §16.E)
 LABEL org.opencontainers.image.title="rer" \

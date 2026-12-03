@@ -319,7 +319,7 @@ Subcommands and options:
 rer version
 ```
 
-`rer version` prints binary version information (e.g. `rer 0.1.0`) and exits with status 0.
+`rer version` prints binary version information (e.g. `rer 0.1.1`) and exits with status 0.
 
 ## Planned Roadmap Commands (`rer capture`)
 

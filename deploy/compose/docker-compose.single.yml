@@ -4,7 +4,7 @@
 
 services:
   rer:
-    image: ghcr.io/emeraldsongold/rer:0.1.0
+    image: ghcr.io/emeraldsongold/rer:0.1.1
     container_name: rer-single
     restart: unless-stopped
     user: "65532:65532"

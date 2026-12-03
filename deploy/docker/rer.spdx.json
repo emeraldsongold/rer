@@ -2,8 +2,8 @@
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "rer-0.1.0",
-  "documentNamespace": "https://github.com/emeraldsongold/rer/spdx/0.1.0",
+  "name": "rer-0.1.1",
+  "documentNamespace": "https://github.com/emeraldsongold/rer/spdx/0.1.1",
   "creationInfo": {
     "creators": [
       "Tool: syft-1.0.0",
@@ -15,7 +15,7 @@
     {
       "SPDXID": "SPDXRef-Package-rer",
       "name": "rer",
-      "versionInfo": "0.1.0",
+      "versionInfo": "0.1.1",
       "downloadLocation": "https://github.com/emeraldsongold/rer",
       "supplier": "Person: Ronald Edward Reeves Jr",
       "licenseConcluded": "Apache-2.0",

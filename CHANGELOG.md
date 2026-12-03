@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-03
+
+First versioned release completing the initial v0.1 roadmap (`RER-F-001` through `RER-F-080`), with unified single-source versioning (`Cargo.toml` synced across packaging, Docker, Helm, and Compose) and a tag-driven draft release workflow.
+
 ### Added - Milestone RER-F-046 (In-tree SRT packet header parser)
 - **In-Tree SRT Header Parser**: Implemented zero-dependency in-tree 16-byte fixed SRT header parsing (`parse_header`, `parse_srt_header`, `parse_data_packet`, `parse_control_packet`) in `crates/rer/src/srt.rs` (SPEC §14, §8), distinguishing data packets from control packets via packet type bit 0/1.
 - **Data Packet Metadata Extraction**: Extracted 31-bit packet sequence number, 26-bit message number, timestamp, destination socket ID, packet position flags, in-order flag, encryption flags, and retransmission flag.
