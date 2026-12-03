@@ -310,4 +310,4 @@ items:
     title: Documentation and project state stay in sync with behavior
     type: docs
     spec_refs: ["§18", "§21"]
-    notes: Every task updates docs, FEATURES.yaml status, and KNOWN_ISSUES.md with linked evidence.
+    notes: Every task that changes behavior updates relevant docs, CHANGELOG.md ([Unreleased]), and KNOWN_ISSUES.md with linked evidence (FEATURES.yaml and ROADMAP.md are owner-controlled; task state lives on GitHub issues).

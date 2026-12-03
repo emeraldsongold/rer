@@ -12,7 +12,8 @@ This document governs autonomous and semi-autonomous implementation agents contr
 
 ## 2. Boundaries and Restrictions
 
-- **Protected Paths**: Agents must never create or modify files under `.github/`, or the root `LICENSE` and `NOTICE` files. CI workflow changes and licensing files are subject to owner-reviewed pull requests only.
+- **Protected Paths**: Agents must never create or modify files under `.github/`, or the root `LICENSE`, `NOTICE`, `deny.toml`, `rust-toolchain.toml`, `FEATURES.yaml`, and `ROADMAP.md` files. CI workflows, licensing, dependency/toolchain policy, and roadmap files are owner-controlled (live task state is tracked on GitHub issue labels).
+- **Changelog Sync**: Pull requests that change behavior or add features/fixes must add a concise bullet under `## [Unreleased]` in `CHANGELOG.md`, and update relevant documentation and `KNOWN_ISSUES.md` when applicable.
 - **No Secrets or Credentials**: Never commit secrets, tokens, private keys, or personal identifiable information.
 - **Autonomy Gates**: Respect the `autonomy` field in [`FEATURES.yaml`](FEATURES.yaml):
   - `ready-auto`: Agent may implement autonomously when prerequisites are met.
