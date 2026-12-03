@@ -114,6 +114,8 @@ jobs:
         run: |
           TAG="${{ needs.build-and-package.outputs.tag }}"
           gh release create "${TAG}" dist/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
             --draft \
             --title "RER ${TAG}" \
             --generate-notes
