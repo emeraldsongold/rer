@@ -34,7 +34,7 @@ criteria live in `FEATURES.yaml`; `§` references point into `docs/SPEC.md`.
 | ID | Title | Applies to |
 |----|-------|------------|
 | RER-T-001 | Simulation and agent-environment test coverage grows with every review finding | Every code review or security finding that uncovers a gap adds deterministic regression tests in the sandbox-compatible suite. |
-| RER-T-002 | Documentation and project state stay in sync with behavior | Every task updates docs, FEATURES.yaml status, and KNOWN_ISSUES.md with linked evidence. |
+| RER-T-002 | Documentation and project state stay in sync with behavior | Every task that changes behavior updates relevant docs, CHANGELOG.md ([Unreleased]), and KNOWN_ISSUES.md with linked evidence (FEATURES.yaml and ROADMAP.md are owner-controlled; task state lives on GitHub issues). |
 
 ## Dependency order
 
