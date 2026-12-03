@@ -4,7 +4,7 @@
 
 services:
   relay-ingress:
-    image: ghcr.io/emeraldsongold/rer:0.1.0
+    image: ghcr.io/emeraldsongold/rer:0.1.1
     container_name: rer-chain-ingress
     restart: unless-stopped
     user: "65532:65532"
@@ -41,7 +41,7 @@ services:
           memory: 32M
 
   relay-egress:
-    image: ghcr.io/emeraldsongold/rer:0.1.0
+    image: ghcr.io/emeraldsongold/rer:0.1.1
     container_name: rer-chain-egress
     restart: unless-stopped
     user: "65532:65532"

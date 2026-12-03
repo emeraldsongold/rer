@@ -218,8 +218,11 @@ fn test_packaging_script_and_artifact_generation() {
         String::from_utf8_lossy(&output.stderr)
     );
 
+    let version = env!("CARGO_PKG_VERSION");
+
     // 1. Verify standalone tarball exists and contains required components
-    let tarball = temp_out.join("rer-0.1.0-linux-x86_64.tar.gz");
+    let tarball_name = format!("rer-{version}-linux-x86_64.tar.gz");
+    let tarball = temp_out.join(&tarball_name);
     assert!(tarball.exists(), "standalone tarball must be generated");
 
     let tar_list = Command::new("tar")
@@ -235,9 +238,10 @@ fn test_packaging_script_and_artifact_generation() {
     assert!(tar_entries.contains("config/rer.yaml"));
 
     // 2. Verify Debian .deb package
-    let deb_pkg = temp_out.join("rer_0.1.0_amd64.deb");
+    let deb_name = format!("rer_{version}_amd64.deb");
+    let deb_pkg = temp_out.join(&deb_name);
     if Command::new("dpkg-deb").arg("--version").output().is_ok() {
-        assert!(deb_pkg.exists(), "rer_0.1.0_amd64.deb must be generated");
+        assert!(deb_pkg.exists(), "{deb_name} must be generated");
 
         let dpkg_c = Command::new("dpkg-deb")
             .arg("-c")
@@ -259,14 +263,15 @@ fn test_packaging_script_and_artifact_generation() {
         assert!(dpkg_i.status.success());
         let deb_info = String::from_utf8_lossy(&dpkg_i.stdout);
         assert!(deb_info.contains("Package: rer"));
-        assert!(deb_info.contains("Version: 0.1.0"));
+        assert!(deb_info.contains(&format!("Version: {version}")));
         assert!(deb_info.contains("Architecture: amd64"));
     }
 
     // 3. Verify RPM package if rpmbuild is present
-    let rpm_pkg = temp_out.join("rer-0.1.0-1.x86_64.rpm");
+    let rpm_name = format!("rer-{version}-1.x86_64.rpm");
+    let rpm_pkg = temp_out.join(&rpm_name);
     if Command::new("rpmbuild").arg("--version").output().is_ok() {
-        assert!(rpm_pkg.exists(), "rer-0.1.0-1.x86_64.rpm must be generated");
+        assert!(rpm_pkg.exists(), "{rpm_name} must be generated");
 
         if Command::new("rpm").arg("--version").output().is_ok() {
             let rpm_list = Command::new("rpm")
@@ -296,7 +301,7 @@ fn test_packaging_script_and_artifact_generation() {
     assert!(checksums_file.exists(), "SHA256SUMS must be generated");
     let checksums_content = std::fs::read_to_string(&checksums_file).expect("read SHA256SUMS");
     assert!(
-        checksums_content.contains("rer-0.1.0-linux-x86_64.tar.gz"),
+        checksums_content.contains(&tarball_name),
         "checksums must include standalone tarball"
     );
 
@@ -307,7 +312,7 @@ fn test_packaging_script_and_artifact_generation() {
     let meta_json: serde_json::Value =
         serde_json::from_str(&metadata_content).expect("metadata.json must be valid JSON");
     assert_eq!(meta_json["name"], "rer");
-    assert_eq!(meta_json["version"], "0.1.0");
+    assert_eq!(meta_json["version"], version);
     assert!(meta_json["artifacts"].as_array().is_some());
     let artifacts = meta_json["artifacts"].as_array().unwrap();
     assert!(
@@ -384,9 +389,10 @@ fn test_install_documentation_acceptance_criteria() {
         "INSTALL must document systemd/rer.service unit"
     );
 
-    // Acceptance criterion 3: In INSTALL, Docker section provides commands to run the container image ghcr.io/emeraldsongold/rer:0.1.0 with options --read-only, --cap-drop=ALL, and --security-opt no-new-privileges:true, mapping port 5000:5000/udp
+    // Acceptance criterion 3: In INSTALL, Docker section provides commands to run the container image ghcr.io/emeraldsongold/rer:<version> with options --read-only, --cap-drop=ALL, and --security-opt no-new-privileges:true, mapping port 5000:5000/udp
+    let expected_image = format!("ghcr.io/emeraldsongold/rer:{}", env!("CARGO_PKG_VERSION"));
     assert!(
-        install_content.contains("ghcr.io/emeraldsongold/rer:0.1.0"),
+        install_content.contains(&expected_image),
         "INSTALL must document Docker container image"
     );
     assert!(
