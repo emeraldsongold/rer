@@ -14,7 +14,7 @@
 # - Graceful SIGTERM shutdown
 # - OCI image annotations matching binary version
 
-ARG RUST_VERSION=1.80
+ARG RUST_VERSION=1.88
 ARG BUILDPLATFORM=linux/amd64
 
 # ============================================================================
