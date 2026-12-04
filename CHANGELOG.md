@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 ### Testing
+- Added end-to-end CLI daemon lifecycle, management JSON (`status`, `streams`, `metrics`), and `SIGTERM`/`SIGINT` clean-shutdown integration tests in `crates/rer/tests/cli_tests.rs`.
 
 ## [0.1.1] - 2026-12-03
 
