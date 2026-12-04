@@ -661,3 +661,261 @@ fn test_cli_replay_json_output() {
     assert_eq!(val["failed"], 0);
     assert_eq!(val["success"], true);
 }
+
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("rer_{}_{}_{}", prefix, std::process::id(), id));
+        std::fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn free_udp_port() -> u16 {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral UDP port");
+    sock.local_addr().unwrap().port()
+}
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn spawn_rer_run(config_path: &Path, sock_path: &Path) -> Self {
+        let child = Command::new(rer_bin())
+            .arg("run")
+            .arg(config_path)
+            .arg("--health-socket")
+            .arg(sock_path)
+            .env_remove("RER_MGMT_SOCKET")
+            .env_remove("RER_HEALTH_SOCKET")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to spawn rer run");
+        Self(Some(child))
+    }
+
+    fn wait_until_socket_ready(&mut self, sock_path: &Path, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if let Some(ref mut child) = self.0 {
+                if let Some(status) = child.try_wait().expect("try_wait failed") {
+                    let out = self.0.take().unwrap().wait_with_output().unwrap();
+                    panic!(
+                        "rer run exited prematurely with {:?}\nstdout: {}\nstderr: {}",
+                        status,
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
+            if sock_path.exists() && std::os::unix::net::UnixStream::connect(sock_path).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!(
+            "timed out waiting for management socket '{}' to become ready",
+            sock_path.display()
+        );
+    }
+
+    fn send_signal_and_wait(
+        mut self,
+        signal: libc::c_int,
+        timeout: std::time::Duration,
+    ) -> std::process::ExitStatus {
+        let mut child = self.0.take().expect("child already consumed");
+        let pid = child.id() as libc::pid_t;
+        let rc = unsafe { libc::kill(pid, signal) };
+        assert_eq!(
+            rc,
+            0,
+            "failed to send signal {} to pid {}: {}",
+            signal,
+            pid,
+            std::io::Error::last_os_error()
+        );
+
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait().expect("try_wait failed") {
+                return status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "rer run did not exit within {:?} after signal {}",
+            timeout, signal
+        );
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn write_test_relay_config(dir: &Path, src_port: u16, dst_port: u16) -> PathBuf {
+    let config_path = dir.join("relay.yaml");
+    let yaml = format!(
+        r#"version: "1"
+instances:
+  - id: "cli-e2e-node"
+    name: "CLI E2E Test Node"
+    mode: "production"
+    streams:
+      - id: "e2e-udp-stream"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{src_port}"
+          mode: "listen"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:{dst_port}"
+          mode: "connect"
+"#
+    );
+    std::fs::write(&config_path, yaml).expect("write test relay config");
+    config_path
+}
+
+#[test]
+fn test_cli_run_management_json_and_sigterm_shutdown() {
+    let dir = TempTestDir::new("e2e_sigterm");
+    let src_port = free_udp_port();
+    let dst_port = free_udp_port();
+    let config_path = write_test_relay_config(&dir.path, src_port, dst_port);
+    let sock_path = dir.path.join("mgmt.sock");
+
+    let mut proc = ChildGuard::spawn_rer_run(&config_path, &sock_path);
+    proc.wait_until_socket_ready(&sock_path, std::time::Duration::from_secs(5));
+
+    // 1. Verify `rer status --socket <sock> --json`
+    let status_out = Command::new(rer_bin())
+        .arg("status")
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("--json")
+        .env_remove("RER_MGMT_SOCKET")
+        .env_remove("RER_HEALTH_SOCKET")
+        .output()
+        .expect("failed to execute rer status");
+    assert!(
+        status_out.status.success(),
+        "rer status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_out.stdout).expect("valid JSON from rer status");
+    assert_eq!(status_json["healthy"], true);
+    assert_eq!(status_json["status"], "healthy");
+    assert_eq!(status_json["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status_json["streams_count"], 1);
+    assert_eq!(status_json["streams"][0]["stream_id"], "e2e-udp-stream");
+
+    // 2. Verify `rer streams --socket <sock> --json`
+    let streams_out = Command::new(rer_bin())
+        .arg("streams")
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("--json")
+        .env_remove("RER_MGMT_SOCKET")
+        .env_remove("RER_HEALTH_SOCKET")
+        .output()
+        .expect("failed to execute rer streams");
+    assert!(
+        streams_out.status.success(),
+        "rer streams failed: {}",
+        String::from_utf8_lossy(&streams_out.stderr)
+    );
+    let streams_json: serde_json::Value =
+        serde_json::from_slice(&streams_out.stdout).expect("valid JSON from rer streams");
+    assert_eq!(streams_json["status"], "healthy");
+    let streams_arr = streams_json["streams"]
+        .as_array()
+        .expect("streams array in rer streams JSON");
+    assert_eq!(streams_arr.len(), 1);
+    assert_eq!(streams_arr[0]["stream_id"], "e2e-udp-stream");
+
+    // 3. Verify `rer metrics --socket <sock> --json`
+    let metrics_out = Command::new(rer_bin())
+        .arg("metrics")
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("--json")
+        .env_remove("RER_MGMT_SOCKET")
+        .env_remove("RER_HEALTH_SOCKET")
+        .output()
+        .expect("failed to execute rer metrics");
+    assert!(
+        metrics_out.status.success(),
+        "rer metrics failed: {}",
+        String::from_utf8_lossy(&metrics_out.stderr)
+    );
+    let metrics_json: serde_json::Value =
+        serde_json::from_slice(&metrics_out.stdout).expect("valid JSON from rer metrics");
+    assert_eq!(metrics_json["healthy"], true);
+    assert_eq!(metrics_json["version"], env!("CARGO_PKG_VERSION"));
+    assert!(metrics_json["counters"]["received_packets"].is_u64());
+    assert!(metrics_json["counters"]["forwarded_packets"].is_u64());
+    assert!(metrics_json["streams"]["e2e-udp-stream"].is_object());
+    assert!(!metrics_json["prometheus_text"]
+        .as_str()
+        .unwrap_or_default()
+        .is_empty());
+
+    // 4. Send SIGTERM and verify exit status 0 + socket cleanup
+    let exit_status = proc.send_signal_and_wait(libc::SIGTERM, std::time::Duration::from_secs(5));
+    assert!(
+        exit_status.success(),
+        "expected exit status 0 on SIGTERM, got {:?}",
+        exit_status
+    );
+    assert!(
+        !sock_path.exists(),
+        "management socket '{}' should be removed on clean shutdown",
+        sock_path.display()
+    );
+}
+
+#[test]
+fn test_cli_run_sigint_clean_shutdown() {
+    let dir = TempTestDir::new("e2e_sigint");
+    let src_port = free_udp_port();
+    let dst_port = free_udp_port();
+    let config_path = write_test_relay_config(&dir.path, src_port, dst_port);
+    let sock_path = dir.path.join("mgmt.sock");
+
+    let mut proc = ChildGuard::spawn_rer_run(&config_path, &sock_path);
+    proc.wait_until_socket_ready(&sock_path, std::time::Duration::from_secs(5));
+
+    let exit_status = proc.send_signal_and_wait(libc::SIGINT, std::time::Duration::from_secs(5));
+    assert!(
+        exit_status.success(),
+        "expected exit status 0 on SIGINT, got {:?}",
+        exit_status
+    );
+    assert!(
+        !sock_path.exists(),
+        "management socket '{}' should be removed on SIGINT shutdown",
+        sock_path.display()
+    );
+}
