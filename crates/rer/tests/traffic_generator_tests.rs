@@ -388,8 +388,8 @@ fn test_simulation_harness_duplicate_scenario() {
         generator: GeneratorConfig {
             seed: 2026,
             packet_size: 128,
-            rate: None,
-            burst: None,
+            rate: Some(5000.0),
+            burst: Some(10),
             duration: None,
             count: Some(1000),
         },

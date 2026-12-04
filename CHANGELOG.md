@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 ### Testing
+- Paced UDP generation (`rate: 5000.0`, `burst: 10`) in `test_simulation_harness_duplicate_scenario` to prevent intermittent OS `SO_RCVBUF` packet drops during unthrottled 1000-packet bursts on busy CI runners.
 
 ## [0.1.1] - 2026-12-03
 
