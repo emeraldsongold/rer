@@ -193,6 +193,22 @@ fn test_rpm_packaging_specifications() {
     );
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tool_available(cmd: &str) -> bool {
+    Command::new(cmd)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 #[test]
 fn test_packaging_script_and_artifact_generation() {
     let pkg_script = repo_root().join("packaging/package.sh");
@@ -201,6 +217,7 @@ fn test_packaging_script_and_artifact_generation() {
     let temp_out = std::env::temp_dir().join(format!("rer_test_dist_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_out);
     std::fs::create_dir_all(&temp_out).unwrap();
+    let _cleanup_guard = TempDirGuard(temp_out.clone());
 
     let output = Command::new(&pkg_script)
         .arg("--arch")
@@ -220,8 +237,9 @@ fn test_packaging_script_and_artifact_generation() {
 
     let version = env!("CARGO_PKG_VERSION");
 
-    // 1. Verify standalone tarball exists and contains required components
-    let tarball_name = format!("rer-{version}-linux-x86_64.tar.gz");
+    // 1. Verify standalone tarball exists, contains required components, and packaged config validates
+    let tarball_stem = format!("rer-{version}-linux-x86_64");
+    let tarball_name = format!("{tarball_stem}.tar.gz");
     let tarball = temp_out.join(&tarball_name);
     assert!(tarball.exists(), "standalone tarball must be generated");
 
@@ -237,10 +255,53 @@ fn test_packaging_script_and_artifact_generation() {
     assert!(tar_entries.contains("systemd/rer.service"));
     assert!(tar_entries.contains("config/rer.yaml"));
 
+    let extract_dir = temp_out.join("extracted");
+    std::fs::create_dir_all(&extract_dir).expect("create extract dir");
+    let tar_extract = Command::new("tar")
+        .arg("-xzf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(&extract_dir)
+        .output()
+        .expect("extract tarball");
+    assert!(
+        tar_extract.status.success(),
+        "tar extraction failed: {}",
+        String::from_utf8_lossy(&tar_extract.stderr)
+    );
+
+    let pkg_root = extract_dir.join(&tarball_stem);
+    let packaged_bin = pkg_root.join("bin/rer");
+    let packaged_config = pkg_root.join("config/rer.yaml");
+    assert!(packaged_bin.exists(), "extracted bin/rer must exist");
+    assert!(
+        packaged_config.exists(),
+        "extracted config/rer.yaml must exist"
+    );
+    assert!(
+        pkg_root.join("systemd/rer.service").exists(),
+        "extracted systemd/rer.service must exist"
+    );
+    assert!(
+        pkg_root.join("doc/README.md").exists(),
+        "extracted doc/README.md must exist"
+    );
+
+    let validate_out = Command::new(&packaged_bin)
+        .arg("validate")
+        .arg(&packaged_config)
+        .output()
+        .expect("run packaged rer validate");
+    assert!(
+        validate_out.status.success(),
+        "rer validate must succeed on packaged config/rer.yaml: stderr: {}",
+        String::from_utf8_lossy(&validate_out.stderr)
+    );
+
     // 2. Verify Debian .deb package
     let deb_name = format!("rer_{version}_amd64.deb");
     let deb_pkg = temp_out.join(&deb_name);
-    if Command::new("dpkg-deb").arg("--version").output().is_ok() {
+    if tool_available("dpkg-deb") {
         assert!(deb_pkg.exists(), "{deb_name} must be generated");
 
         let dpkg_c = Command::new("dpkg-deb")
@@ -270,10 +331,10 @@ fn test_packaging_script_and_artifact_generation() {
     // 3. Verify RPM package if rpmbuild is present
     let rpm_name = format!("rer-{version}-1.x86_64.rpm");
     let rpm_pkg = temp_out.join(&rpm_name);
-    if Command::new("rpmbuild").arg("--version").output().is_ok() {
+    if tool_available("rpmbuild") {
         assert!(rpm_pkg.exists(), "{rpm_name} must be generated");
 
-        if Command::new("rpm").arg("--version").output().is_ok() {
+        if tool_available("rpm") {
             let rpm_list = Command::new("rpm")
                 .arg("-qpl")
                 .arg(&rpm_pkg)
@@ -304,6 +365,19 @@ fn test_packaging_script_and_artifact_generation() {
         checksums_content.contains(&tarball_name),
         "checksums must include standalone tarball"
     );
+    if tool_available("sha256sum") {
+        let sha_check = Command::new("sha256sum")
+            .arg("-c")
+            .arg("SHA256SUMS")
+            .current_dir(&temp_out)
+            .output()
+            .expect("sha256sum -c");
+        assert!(
+            sha_check.status.success(),
+            "sha256sum -c SHA256SUMS failed: {}",
+            String::from_utf8_lossy(&sha_check.stderr)
+        );
+    }
 
     // 5. Verify metadata.json
     let metadata_file = temp_out.join("metadata.json");
@@ -319,9 +393,6 @@ fn test_packaging_script_and_artifact_generation() {
         !artifacts.is_empty(),
         "metadata.json must list generated artifacts"
     );
-
-    // Clean up temporary output directory
-    let _ = std::fs::remove_dir_all(&temp_out);
 }
 
 #[test]
