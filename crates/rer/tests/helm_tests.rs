@@ -179,6 +179,35 @@ fn test_helm_chart_security_context_and_non_root() {
         deploy_tpl.contains("mountPath: /etc/rer"),
         "deployment.yaml must mount /etc/rer for config"
     );
+
+    // Overlay values files must not weaken non-root securityContext defaults
+    for filename in ["values-simple.yaml", "values-multi-instance.yaml"] {
+        let overlay_path = repo_root().join("deploy/helm/rer").join(filename);
+        let overlay_content = fs::read_to_string(&overlay_path).expect("read overlay values");
+        let overlay: serde_yaml::Value =
+            serde_yaml::from_str(&overlay_content).expect("parse overlay values");
+
+        if let Some(run_as_non_root) = overlay["podSecurityContext"]["runAsNonRoot"].as_bool() {
+            assert!(
+                run_as_non_root,
+                "{filename} must not set podSecurityContext.runAsNonRoot to false"
+            );
+        }
+        if let Some(allow_priv_esc) =
+            overlay["securityContext"]["allowPrivilegeEscalation"].as_bool()
+        {
+            assert!(
+                !allow_priv_esc,
+                "{filename} must not set securityContext.allowPrivilegeEscalation to true"
+            );
+        }
+        if let Some(read_only_fs) = overlay["securityContext"]["readOnlyRootFilesystem"].as_bool() {
+            assert!(
+                read_only_fs,
+                "{filename} must not set securityContext.readOnlyRootFilesystem to false"
+            );
+        }
+    }
 }
 
 // ============================================================================

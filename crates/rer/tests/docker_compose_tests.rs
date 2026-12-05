@@ -32,24 +32,28 @@ fn pick_unused_port() -> u16 {
 // 1. Dockerfile Specifications, Version Metadata, & Non-Root Hardening
 // ============================================================================
 
-#[test]
-fn test_dockerfile_multiarch_nonroot_and_metadata() {
-    let dockerfile_path = repo_root().join("deploy").join("docker").join("Dockerfile");
-    assert!(dockerfile_path.exists(), "Dockerfile must exist");
+fn verify_dockerfile(dockerfile_path: &Path, expected_version: &str) {
+    assert!(
+        dockerfile_path.exists(),
+        "Dockerfile must exist at {}",
+        dockerfile_path.display()
+    );
 
-    let content = fs::read_to_string(&dockerfile_path).expect("read Dockerfile");
+    let content = fs::read_to_string(dockerfile_path).expect("read Dockerfile");
 
     // Must use minimal distroless base image
     assert!(
         content.contains("FROM gcr.io/distroless/cc-debian12:nonroot")
             || content.contains("distroless"),
-        "Runtime image must use minimal distroless base image"
+        "{}: Runtime image must use minimal distroless base image",
+        dockerfile_path.display()
     );
 
     // Must run as non-root user (UID 65532 nonroot)
     assert!(
         content.contains("USER 65532:65532") || content.contains("USER nonroot"),
-        "Dockerfile must execute as non-root"
+        "{}: Dockerfile must execute as non-root",
+        dockerfile_path.display()
     );
 
     // Must not invoke shell in runtime image
@@ -59,28 +63,36 @@ fn test_dockerfile_multiarch_nonroot_and_metadata() {
         .expect("runtime stage in Dockerfile");
     assert!(
         !runtime_stage.contains("RUN /bin/sh") && !runtime_stage.contains("RUN apt"),
-        "Runtime stage must not invoke shell or package manager"
+        "{}: Runtime stage must not invoke shell or package manager",
+        dockerfile_path.display()
     );
 
     // Healthcheck must use exec form without shell
     assert!(
         content.contains(r#"CMD ["/usr/local/bin/rer", "health"]"#)
             || content.contains(r#"CMD ["rer", "health"]"#),
-        "HEALTHCHECK must use exec form calling rer health"
+        "{}: HEALTHCHECK must use exec form calling rer health",
+        dockerfile_path.display()
     );
 
-    // Version label metadata must match binary version
-    let expected_version = rer::version();
+    // Version label metadata must match Cargo.toml / binary version
     let version_pattern = r#"org.opencontainers.image.version="${VERSION}""#;
     let default_version_arg = format!(r#"ARG VERSION={expected_version}"#);
     assert!(
         content.contains(version_pattern) && content.contains(&default_version_arg),
-        "Image version metadata must match binary version {expected_version}"
+        "{}: Image version metadata must match binary version {expected_version}",
+        dockerfile_path.display()
     );
+}
 
-    // Root Dockerfile must also exist and match
+#[test]
+fn test_dockerfile_multiarch_nonroot_and_metadata() {
+    let expected_version = rer::version();
+    let deploy_dockerfile = repo_root().join("deploy").join("docker").join("Dockerfile");
     let root_dockerfile = repo_root().join("Dockerfile");
-    assert!(root_dockerfile.exists(), "Root Dockerfile must exist");
+
+    verify_dockerfile(&deploy_dockerfile, expected_version);
+    verify_dockerfile(&root_dockerfile, expected_version);
 }
 
 // ============================================================================
