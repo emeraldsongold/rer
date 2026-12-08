@@ -639,3 +639,515 @@ instances:
 
     relay.stop();
 }
+
+// ===========================================================================
+// RER-F-104: Paced rer-binary conversion tests (<= 500 pps) & mixed fan-out
+// ===========================================================================
+
+fn rer_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_rer")
+}
+
+struct RerProcessGuard {
+    child: Option<std::process::Child>,
+    cleanup_paths: Vec<std::path::PathBuf>,
+}
+
+impl RerProcessGuard {
+    fn new(child: std::process::Child, cleanup_paths: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            child: Some(child),
+            cleanup_paths,
+        }
+    }
+
+    fn stop_gracefully(&mut self) -> std::process::ExitStatus {
+        let mut child = self.child.take().expect("child already stopped");
+        let pid = child.id() as libc::pid_t;
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        child.wait().expect("wait for rer child")
+    }
+}
+
+impl Drop for RerProcessGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for path in &self.cleanup_paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn spawn_rer_with_socket(
+    config_path: &std::path::Path,
+    sock_path: &std::path::Path,
+) -> RerProcessGuard {
+    let child = std::process::Command::new(rer_bin())
+        .arg("run")
+        .arg("--config")
+        .arg(config_path)
+        .arg("--health-socket")
+        .arg(sock_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn rer run");
+    RerProcessGuard::new(
+        child,
+        vec![config_path.to_path_buf(), sock_path.to_path_buf()],
+    )
+}
+
+fn wait_for_mgmt_ready(sock_path: &std::path::Path) {
+    let sock_str = sock_path.to_str().expect("utf8 socket path");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(status) =
+            rer::management::query_status(sock_str, Duration::from_millis(200), None)
+        {
+            if status.healthy {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for management socket {:?}", sock_path);
+}
+
+fn connect_tcp_with_retry(port: u16) -> TcpStream {
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(stream) = TcpStream::connect(&addr) {
+            let _ = stream.set_nodelay(true);
+            return stream;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out connecting to TCP relay source on {addr}");
+}
+
+fn wait_for_forwarded_count(
+    sock_path: &std::path::Path,
+    expected: u64,
+) -> rer::management::StatusReport {
+    let sock_str = sock_path.to_str().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = rer::management::query_status(sock_str, Duration::from_secs(1), None)
+            .expect("query status");
+        if status.aggregate_counters.forwarded_packets >= expected
+            || std::time::Instant::now() >= deadline
+        {
+            return status;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn test_rer_binary_paced_udp_to_udp_conversion() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let dest_port = receiver.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+    let unique = pick_unused_port();
+
+    let temp_dir = std::env::temp_dir();
+    let cfg_path = temp_dir.join(format!("rer_tcp_u2u_{listen_port}_{unique}.yaml"));
+    let sock_path = temp_dir.join(format!("rer_tcp_u2u_{listen_port}_{unique}.sock"));
+    let _ = std::fs::remove_file(&sock_path);
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+version: "1"
+instances:
+  - id: "rer-bin-u2u"
+    streams:
+      - id: "s-u2u"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{listen_port}"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:{dest_port}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut guard = spawn_rer_with_socket(&cfg_path, &sock_path);
+    wait_for_mgmt_ready(&sock_path);
+
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let packet_count = 30usize;
+    let pacing = Duration::from_millis(3); // ~333 pps (<= 500 pps)
+
+    for i in 0..packet_count {
+        let mut payload = vec![(i & 0xFF) as u8; 128];
+        payload[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        sender
+            .send_to(&payload, format!("127.0.0.1:{listen_port}"))
+            .expect("send udp");
+        thread::sleep(pacing);
+    }
+
+    let mut buf = [0u8; 2048];
+    for i in 0..packet_count {
+        let (n, _) = receiver.recv_from(&mut buf).expect("recv udp");
+        assert_eq!(n, 128);
+        assert_eq!(u64::from_be_bytes(buf[..8].try_into().unwrap()), i as u64);
+    }
+
+    let status = wait_for_forwarded_count(&sock_path, packet_count as u64);
+    assert_eq!(
+        status.aggregate_counters.received_packets,
+        packet_count as u64
+    );
+    assert_eq!(
+        status.aggregate_counters.forwarded_packets,
+        packet_count as u64
+    );
+    assert_eq!(status.aggregate_counters.dropped_packets, 0);
+    assert_eq!(status.aggregate_counters.destination_errors, 0);
+
+    assert!(guard.stop_gracefully().success());
+}
+
+#[test]
+fn test_rer_binary_paced_udp_to_tcp_conversion() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp dest");
+    let dest_port = listener.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+    let unique = pick_unused_port();
+
+    let temp_dir = std::env::temp_dir();
+    let cfg_path = temp_dir.join(format!("rer_tcp_u2t_{listen_port}_{unique}.yaml"));
+    let sock_path = temp_dir.join(format!("rer_tcp_u2t_{listen_port}_{unique}.sock"));
+    let _ = std::fs::remove_file(&sock_path);
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+version: "1"
+instances:
+  - id: "rer-bin-u2t"
+    streams:
+      - id: "s-u2t"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{listen_port}"
+        destination:
+          transport: "tcp"
+          address: "127.0.0.1:{dest_port}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut guard = spawn_rer_with_socket(&cfg_path, &sock_path);
+    wait_for_mgmt_ready(&sock_path);
+
+    let packet_count = 30usize;
+    let rx_handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept tcp from rer");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let shutdown = AtomicBool::new(false);
+        for i in 0..packet_count {
+            let frame = read_frame(&mut stream, 4096, &shutdown)
+                .expect("read frame")
+                .expect("expected frame");
+            assert_eq!(frame.len(), 160);
+            assert_eq!(u64::from_be_bytes(frame[..8].try_into().unwrap()), i as u64);
+        }
+    });
+
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let pacing = Duration::from_millis(3); // ~333 pps (<= 500 pps)
+    for i in 0..packet_count {
+        let mut payload = vec![(i & 0xFF) as u8; 160];
+        payload[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        sender
+            .send_to(&payload, format!("127.0.0.1:{listen_port}"))
+            .expect("send udp");
+        thread::sleep(pacing);
+    }
+
+    rx_handle.join().expect("tcp receiver thread");
+
+    let status = wait_for_forwarded_count(&sock_path, packet_count as u64);
+    assert_eq!(
+        status.aggregate_counters.received_packets,
+        packet_count as u64
+    );
+    assert_eq!(
+        status.aggregate_counters.forwarded_packets,
+        packet_count as u64
+    );
+    assert_eq!(status.aggregate_counters.dropped_packets, 0);
+    assert_eq!(status.aggregate_counters.destination_errors, 0);
+
+    assert!(guard.stop_gracefully().success());
+}
+
+#[test]
+fn test_rer_binary_paced_tcp_to_udp_conversion() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind udp dest");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let dest_port = receiver.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+    let unique = pick_unused_port();
+
+    let temp_dir = std::env::temp_dir();
+    let cfg_path = temp_dir.join(format!("rer_tcp_t2u_{listen_port}_{unique}.yaml"));
+    let sock_path = temp_dir.join(format!("rer_tcp_t2u_{listen_port}_{unique}.sock"));
+    let _ = std::fs::remove_file(&sock_path);
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+version: "1"
+instances:
+  - id: "rer-bin-t2u"
+    streams:
+      - id: "s-t2u"
+        source:
+          transport: "tcp"
+          address: "127.0.0.1:{listen_port}"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:{dest_port}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut guard = spawn_rer_with_socket(&cfg_path, &sock_path);
+    wait_for_mgmt_ready(&sock_path);
+
+    let mut client = connect_tcp_with_retry(listen_port);
+    let packet_count = 30usize;
+    let pacing = Duration::from_millis(3); // ~333 pps (<= 500 pps)
+
+    for i in 0..packet_count {
+        let mut payload = vec![(i & 0xFF) as u8; 144];
+        payload[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        client
+            .write_all(&encode_frame(&payload))
+            .expect("write tcp frame");
+        thread::sleep(pacing);
+    }
+
+    let mut buf = [0u8; 2048];
+    for i in 0..packet_count {
+        let (n, _) = receiver.recv_from(&mut buf).expect("recv udp");
+        assert_eq!(n, 144);
+        assert_eq!(u64::from_be_bytes(buf[..8].try_into().unwrap()), i as u64);
+    }
+
+    let status = wait_for_forwarded_count(&sock_path, packet_count as u64);
+    assert_eq!(
+        status.aggregate_counters.received_packets,
+        packet_count as u64
+    );
+    assert_eq!(
+        status.aggregate_counters.forwarded_packets,
+        packet_count as u64
+    );
+    assert_eq!(status.aggregate_counters.dropped_packets, 0);
+    assert_eq!(status.aggregate_counters.destination_errors, 0);
+
+    assert!(guard.stop_gracefully().success());
+}
+
+#[test]
+fn test_rer_binary_paced_tcp_to_tcp_conversion() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp dest");
+    let dest_port = listener.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+    let unique = pick_unused_port();
+
+    let temp_dir = std::env::temp_dir();
+    let cfg_path = temp_dir.join(format!("rer_tcp_t2t_{listen_port}_{unique}.yaml"));
+    let sock_path = temp_dir.join(format!("rer_tcp_t2t_{listen_port}_{unique}.sock"));
+    let _ = std::fs::remove_file(&sock_path);
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+version: "1"
+instances:
+  - id: "rer-bin-t2t"
+    streams:
+      - id: "s-t2t"
+        source:
+          transport: "tcp"
+          address: "127.0.0.1:{listen_port}"
+        destination:
+          transport: "tcp"
+          address: "127.0.0.1:{dest_port}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut guard = spawn_rer_with_socket(&cfg_path, &sock_path);
+    wait_for_mgmt_ready(&sock_path);
+
+    let packet_count = 30usize;
+    let rx_handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept tcp from rer");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let shutdown = AtomicBool::new(false);
+        for i in 0..packet_count {
+            let frame = read_frame(&mut stream, 4096, &shutdown)
+                .expect("read frame")
+                .expect("expected frame");
+            assert_eq!(frame.len(), 192);
+            assert_eq!(u64::from_be_bytes(frame[..8].try_into().unwrap()), i as u64);
+        }
+    });
+
+    let mut client = connect_tcp_with_retry(listen_port);
+    let pacing = Duration::from_millis(3); // ~333 pps (<= 500 pps)
+    for i in 0..packet_count {
+        let mut payload = vec![(i & 0xFF) as u8; 192];
+        payload[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        client
+            .write_all(&encode_frame(&payload))
+            .expect("write tcp frame");
+        thread::sleep(pacing);
+    }
+
+    rx_handle.join().expect("tcp receiver thread");
+
+    let status = wait_for_forwarded_count(&sock_path, packet_count as u64);
+    assert_eq!(
+        status.aggregate_counters.received_packets,
+        packet_count as u64
+    );
+    assert_eq!(
+        status.aggregate_counters.forwarded_packets,
+        packet_count as u64
+    );
+    assert_eq!(status.aggregate_counters.dropped_packets, 0);
+    assert_eq!(status.aggregate_counters.destination_errors, 0);
+
+    assert!(guard.stop_gracefully().success());
+}
+
+#[test]
+fn test_rer_binary_fanout_mixed_tcp_udp_with_unreachable_tcp_sibling() {
+    let healthy_udp = UdpSocket::bind("127.0.0.1:0").expect("bind healthy udp");
+    healthy_udp
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let healthy_udp_port = healthy_udp.local_addr().unwrap().port();
+
+    let healthy_tcp_listener = TcpListener::bind("127.0.0.1:0").expect("bind healthy tcp");
+    let healthy_tcp_port = healthy_tcp_listener.local_addr().unwrap().port();
+
+    // Ephemeral port with no listener -> connection refused / unreachable
+    let unreachable_tcp_port = pick_unused_port();
+    let listen_port = pick_unused_port();
+    let unique = pick_unused_port();
+
+    let temp_dir = std::env::temp_dir();
+    let cfg_path = temp_dir.join(format!("rer_tcp_fanout_{listen_port}_{unique}.yaml"));
+    let sock_path = temp_dir.join(format!("rer_tcp_fanout_{listen_port}_{unique}.sock"));
+    let _ = std::fs::remove_file(&sock_path);
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+version: "1"
+instances:
+  - id: "rer-mixed-fanout"
+    streams:
+      - id: "fanout-mixed"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{listen_port}"
+        destinations:
+          - transport: "udp"
+            address: "127.0.0.1:{healthy_udp_port}"
+          - transport: "tcp"
+            address: "127.0.0.1:{unreachable_tcp_port}"
+          - transport: "tcp"
+            address: "127.0.0.1:{healthy_tcp_port}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut guard = spawn_rer_with_socket(&cfg_path, &sock_path);
+    wait_for_mgmt_ready(&sock_path);
+
+    let packet_count = 10usize;
+    let tcp_rx_handle = thread::spawn(move || {
+        let (mut stream, _) = healthy_tcp_listener.accept().expect("accept healthy tcp");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let shutdown = AtomicBool::new(false);
+        for i in 0..packet_count {
+            let frame = read_frame(&mut stream, 4096, &shutdown)
+                .expect("read frame")
+                .expect("expected frame");
+            assert_eq!(frame, format!("mixed-fanout-{i:02}").into_bytes());
+        }
+    });
+
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let pacing = Duration::from_millis(5); // 200 pps (<= 500 pps)
+    for i in 0..packet_count {
+        let msg = format!("mixed-fanout-{i:02}");
+        sender
+            .send_to(msg.as_bytes(), format!("127.0.0.1:{listen_port}"))
+            .expect("send udp");
+        thread::sleep(pacing);
+    }
+
+    let mut buf = [0u8; 256];
+    for i in 0..packet_count {
+        let (n, _) = healthy_udp.recv_from(&mut buf).expect("healthy udp recv");
+        assert_eq!(&buf[..n], format!("mixed-fanout-{i:02}").as_bytes());
+    }
+    tcp_rx_handle.join().expect("healthy tcp sibling thread");
+
+    let status = wait_for_forwarded_count(&sock_path, (packet_count * 2) as u64);
+    assert_eq!(
+        status.aggregate_counters.received_packets,
+        packet_count as u64
+    );
+    assert_eq!(
+        status.aggregate_counters.forwarded_packets,
+        (packet_count * 2) as u64
+    );
+    assert!(
+        status.aggregate_counters.destination_errors >= 1,
+        "unreachable TCP sibling must increment destination_errors (got {})",
+        status.aggregate_counters.destination_errors
+    );
+
+    assert!(guard.stop_gracefully().success());
+}
