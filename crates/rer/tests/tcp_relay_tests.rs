@@ -639,3 +639,107 @@ instances:
 
     relay.stop();
 }
+
+#[test]
+fn test_length_prefixed_framing_1_byte_fragmented_reads() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let dest_port = receiver.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+
+    let yaml = format!(
+        r#"
+version: "1"
+instances:
+  - id: "relay-lp-frag"
+    streams:
+      - id: "s-lp-frag"
+        source:
+          transport: "tcp"
+          address: "127.0.0.1:{listen_port}"
+          framing: "length_prefixed"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:{dest_port}"
+"#
+    );
+
+    let config = Config::from_yaml_str(&yaml).expect("valid config");
+    let relay = Relay::start(&config).expect("start relay");
+    thread::sleep(Duration::from_millis(40));
+
+    let mut client =
+        TcpStream::connect(format!("127.0.0.1:{listen_port}")).expect("connect to relay tcp");
+    client.set_nodelay(true).unwrap();
+
+    let payload = b"length-prefixed-1byte-fragmented-payload";
+    let frame = encode_frame(payload);
+    for &b in &frame {
+        client.write_all(&[b]).expect("write byte");
+        client.flush().expect("flush byte");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let mut buf = vec![0u8; 1024];
+    let (n, _) = receiver
+        .recv_from(&mut buf)
+        .expect("receive reassembled length-prefixed frame");
+    assert_eq!(&buf[..n], payload);
+
+    relay.stop();
+}
+
+#[test]
+fn test_length_prefixed_framing_concatenated_multi_frame_reads() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let dest_port = receiver.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+
+    let yaml = format!(
+        r#"
+version: "1"
+instances:
+  - id: "relay-lp-concat"
+    streams:
+      - id: "s-lp-concat"
+        source:
+          transport: "tcp"
+          address: "127.0.0.1:{listen_port}"
+          framing: "length_prefixed"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:{dest_port}"
+"#
+    );
+
+    let config = Config::from_yaml_str(&yaml).expect("valid config");
+    let relay = Relay::start(&config).expect("start relay");
+    thread::sleep(Duration::from_millis(40));
+
+    let mut client =
+        TcpStream::connect(format!("127.0.0.1:{listen_port}")).expect("connect to relay tcp");
+    client.set_nodelay(true).unwrap();
+
+    let payloads: [&[u8]; 3] = [b"lp-frame-one", b"lp-frame-two", b"lp-frame-three"];
+    let mut batch = Vec::new();
+    for p in &payloads {
+        batch.extend_from_slice(&encode_frame(p));
+    }
+    client.write_all(&batch).expect("write concatenated frames");
+    client.flush().expect("flush");
+
+    let mut buf = vec![0u8; 1024];
+    for expected in &payloads {
+        let (n, _) = receiver
+            .recv_from(&mut buf)
+            .expect("receive individual length-prefixed frame");
+        assert_eq!(&buf[..n], *expected);
+    }
+
+    relay.stop();
+}

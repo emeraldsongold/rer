@@ -190,3 +190,59 @@ instances:
 
     relay.stop();
 }
+
+#[test]
+fn test_tcp_relay_modbus_framing_concatenated_multi_frame_reads() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let dest_port = receiver.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+
+    let yaml = format!(
+        r#"
+version: "1"
+instances:
+  - id: "relay-modbus-concat"
+    streams:
+      - id: "s-modbus-concat"
+        source:
+          transport: "tcp"
+          address: "127.0.0.1:{listen_port}"
+          framing: "modbus_tcp"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:{dest_port}"
+"#
+    );
+
+    let config = Config::from_yaml_str(&yaml).expect("valid config");
+    let relay = Relay::start(&config).expect("start relay");
+    thread::sleep(Duration::from_millis(40));
+
+    let mut client =
+        TcpStream::connect(format!("127.0.0.1:{listen_port}")).expect("connect to relay tcp");
+    client.set_nodelay(true).unwrap();
+
+    let f1 = encode_modbus_frame(1, 1, 3, &[0x00, 0x00, 0x00, 0x02]);
+    let f2 = encode_modbus_frame(2, 1, 6, &[0x00, 0x01, 0x00, 0x2A]);
+    let f3 = encode_modbus_exception_response(3, 1, 3, 2);
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&f1);
+    batch.extend_from_slice(&f2);
+    batch.extend_from_slice(&f3);
+    client.write_all(&batch).expect("write concatenated frames");
+    client.flush().expect("flush");
+
+    let mut buf = vec![0u8; 1024];
+    for expected in [&f1, &f2, &f3] {
+        let (n, _) = receiver
+            .recv_from(&mut buf)
+            .expect("receive individual modbus frame");
+        assert_eq!(&buf[..n], expected.as_slice());
+    }
+
+    relay.stop();
+}

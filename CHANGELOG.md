@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Paced UDP generation (`rate: 5000.0`, `burst: 10`) in `test_simulation_harness_duplicate_scenario` to prevent intermittent OS `SO_RCVBUF` packet drops during unthrottled 1000-packet bursts on busy CI runners.
 - Extended `test_packaging_script_and_artifact_generation` in `crates/rer/tests/packaging_tests.rs` to extract the generated tarball, run `rer validate` on the packaged `config/rer.yaml`, and verify `SHA256SUMS` with `sha256sum -c`.
 - Extended `crates/rer/tests/docker_compose_tests.rs` and `crates/rer/tests/helm_tests.rs` to also verify root `Dockerfile` non-root/version parity and ensure Helm overlay values files do not weaken non-root `securityContext` defaults.
+- Added end-to-end protocol inspection, drop/passthrough integration tests (`quic_integration_tests.rs`, `dnp3_integration_tests.rs`, `modbus_integration_tests.rs`, `kiss_integration_tests.rs`) and TCP fragmented/concatenated framing tests (`tcp_relay_tests.rs`, `dnp3_framing_tests.rs`, `modbus_tcp_framing_tests.rs`).
 
 ## [0.1.1] - 2026-12-03
 
