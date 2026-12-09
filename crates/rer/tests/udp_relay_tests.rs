@@ -457,3 +457,262 @@ instances:
         "rer run must fail when no config file provided"
     );
 }
+
+// ---------------------------------------------------------------------------
+// RER-F-104: Paced rer-binary UDP-to-UDP & fan-out with unreachable sibling
+// ---------------------------------------------------------------------------
+
+struct RerProcessGuard {
+    child: Option<Child>,
+    cleanup_paths: Vec<std::path::PathBuf>,
+}
+
+impl RerProcessGuard {
+    fn new(child: Child, cleanup_paths: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            child: Some(child),
+            cleanup_paths,
+        }
+    }
+
+    fn stop_gracefully(&mut self) -> std::process::ExitStatus {
+        let mut child = self.child.take().expect("child already stopped");
+        let pid = child.id() as libc::pid_t;
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        child.wait().expect("wait for rer child")
+    }
+}
+
+impl Drop for RerProcessGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for path in &self.cleanup_paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn spawn_rer_with_socket(config_path: &Path, sock_path: &Path) -> RerProcessGuard {
+    let child = Command::new(rer_bin())
+        .arg("run")
+        .arg("--config")
+        .arg(config_path)
+        .arg("--health-socket")
+        .arg(sock_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn rer run");
+    RerProcessGuard::new(
+        child,
+        vec![config_path.to_path_buf(), sock_path.to_path_buf()],
+    )
+}
+
+fn wait_for_mgmt_ready(sock_path: &Path) {
+    let sock_str = sock_path.to_str().expect("utf8 socket path");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(status) =
+            rer::management::query_status(sock_str, Duration::from_millis(200), None)
+        {
+            if status.healthy {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for management socket {:?}", sock_path);
+}
+
+#[test]
+fn test_rer_binary_paced_udp_to_udp() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set timeout");
+    let dest_port = receiver.local_addr().expect("dest addr").port();
+    let listen_port = pick_unused_port();
+    let unique = pick_unused_port();
+
+    let temp_dir = std::env::temp_dir();
+    let cfg_path = temp_dir.join(format!("rer_f104_u2u_{listen_port}_{unique}.yaml"));
+    let sock_path = temp_dir.join(format!("rer_f104_u2u_{listen_port}_{unique}.sock"));
+    let _ = std::fs::remove_file(&sock_path);
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+version: "1"
+instances:
+  - id: "rer-u2u"
+    streams:
+      - id: "u2u-stream"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{listen_port}"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:{dest_port}"
+"#
+        ),
+    )
+    .expect("write config");
+
+    let mut guard = spawn_rer_with_socket(&cfg_path, &sock_path);
+    wait_for_mgmt_ready(&sock_path);
+
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+    let packet_count = 40usize;
+    let pacing = Duration::from_millis(3); // ~333 pps (<= 500 pps)
+
+    for i in 0..packet_count {
+        let mut payload = vec![(i & 0xFF) as u8; 128];
+        payload[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        sender
+            .send_to(&payload, format!("127.0.0.1:{listen_port}"))
+            .expect("send datagram");
+        thread::sleep(pacing);
+    }
+
+    let mut buf = [0u8; 2048];
+    for i in 0..packet_count {
+        let (n, _) = receiver.recv_from(&mut buf).expect("receive datagram");
+        assert_eq!(n, 128);
+        let seq = u64::from_be_bytes(buf[..8].try_into().unwrap());
+        assert_eq!(seq, i as u64);
+    }
+
+    let sock_str = sock_path.to_str().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut final_status = rer::management::query_status(sock_str, Duration::from_secs(1), None)
+        .expect("query status");
+    while final_status.aggregate_counters.forwarded_packets < packet_count as u64
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+        final_status = rer::management::query_status(sock_str, Duration::from_secs(1), None)
+            .expect("query status");
+    }
+
+    assert_eq!(
+        final_status.aggregate_counters.received_packets,
+        packet_count as u64
+    );
+    assert_eq!(
+        final_status.aggregate_counters.forwarded_packets,
+        packet_count as u64
+    );
+    assert_eq!(final_status.aggregate_counters.dropped_packets, 0);
+    assert_eq!(final_status.aggregate_counters.destination_errors, 0);
+
+    let exit = guard.stop_gracefully();
+    assert!(exit.success(), "rer must exit cleanly on SIGTERM");
+}
+
+#[test]
+fn test_rer_binary_fanout_healthy_siblings_continue_when_one_dest_unreachable() {
+    let rx1 = UdpSocket::bind("127.0.0.1:0").expect("bind rx1");
+    let rx2 = UdpSocket::bind("127.0.0.1:0").expect("bind rx2");
+    rx1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    rx2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    let port1 = rx1.local_addr().unwrap().port();
+    let port2 = rx2.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+    let unique = pick_unused_port();
+
+    let temp_dir = std::env::temp_dir();
+    let cfg_path = temp_dir.join(format!("rer_f104_fanout_{listen_port}_{unique}.yaml"));
+    let sock_path = temp_dir.join(format!("rer_f104_fanout_{listen_port}_{unique}.sock"));
+    let _ = std::fs::remove_file(&sock_path);
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+version: "1"
+instances:
+  - id: "rer-fanout"
+    streams:
+      - id: "fanout-udp"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{listen_port}"
+        destinations:
+          - transport: "udp"
+            address: "127.0.0.1:{port1}"
+          - transport: "udp"
+            address: "255.255.255.255:9999"
+          - transport: "udp"
+            address: "127.0.0.1:{port2}"
+"#
+        ),
+    )
+    .expect("write config");
+
+    let mut guard = spawn_rer_with_socket(&cfg_path, &sock_path);
+    wait_for_mgmt_ready(&sock_path);
+
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+    let packet_count = 15usize;
+    let pacing = Duration::from_millis(3);
+
+    for i in 0..packet_count {
+        let msg = format!("fanout-pkt-{i:03}");
+        sender
+            .send_to(msg.as_bytes(), format!("127.0.0.1:{listen_port}"))
+            .expect("send fanout packet");
+        thread::sleep(pacing);
+    }
+
+    let mut buf1 = [0u8; 256];
+    let mut buf2 = [0u8; 256];
+    for i in 0..packet_count {
+        let expected = format!("fanout-pkt-{i:03}");
+        let (n1, _) = rx1
+            .recv_from(&mut buf1)
+            .expect("healthy sibling 1 must receive every packet");
+        let (n2, _) = rx2
+            .recv_from(&mut buf2)
+            .expect("healthy sibling 2 must receive every packet");
+        assert_eq!(&buf1[..n1], expected.as_bytes());
+        assert_eq!(&buf2[..n2], expected.as_bytes());
+    }
+
+    let sock_str = sock_path.to_str().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut status = rer::management::query_status(sock_str, Duration::from_secs(1), None)
+        .expect("query status");
+    while (status.aggregate_counters.forwarded_packets < (packet_count * 2) as u64
+        || status.aggregate_counters.destination_errors == 0)
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+        status = rer::management::query_status(sock_str, Duration::from_secs(1), None)
+            .expect("query status");
+    }
+
+    assert_eq!(
+        status.aggregate_counters.received_packets,
+        packet_count as u64
+    );
+    assert_eq!(
+        status.aggregate_counters.forwarded_packets,
+        (packet_count * 2) as u64
+    );
+    assert!(
+        status.aggregate_counters.destination_errors >= packet_count as u64,
+        "unreachable destination must increment destination_errors (got {})",
+        status.aggregate_counters.destination_errors
+    );
+
+    let exit = guard.stop_gracefully();
+    assert!(exit.success(), "rer must exit cleanly on SIGTERM");
+}
