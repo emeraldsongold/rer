@@ -6,7 +6,7 @@ name: ci
 # "no Cargo.toml" and passes, so this workflow can be a required status check.
 on:
   push:
-    branches: [main, "rer/**"]
+    branches: [main, "rer/**", "studio/**"]
   pull_request:
 
 permissions:
