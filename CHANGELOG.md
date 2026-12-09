@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 ### Testing
+- Added end-to-end `rer` binary paced UDP/TCP conversion (`<= 500 pps`), mixed/UDP fan-out error resilience, and multi-hop chained-instance management-counter correlation tests in `crates/rer/tests/udp_relay_tests.rs`, `crates/rer/tests/tcp_relay_tests.rs`, and `crates/rer/tests/multi_relay_tests.rs` (`RER-F-104`).
 - Added end-to-end CLI daemon lifecycle, management JSON (`status`, `streams`, `metrics`), and `SIGTERM`/`SIGINT` clean-shutdown integration tests in `crates/rer/tests/cli_tests.rs`.
 - Paced UDP generation (`rate: 5000.0`, `burst: 10`) in `test_simulation_harness_duplicate_scenario` to prevent intermittent OS `SO_RCVBUF` packet drops during unthrottled 1000-packet bursts on busy CI runners.
 - Extended `test_packaging_script_and_artifact_generation` in `crates/rer/tests/packaging_tests.rs` to extract the generated tarball, run `rer validate` on the packaged `config/rer.yaml`, and verify `SHA256SUMS` with `sha256sum -c`.
