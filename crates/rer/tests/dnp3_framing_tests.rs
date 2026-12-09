@@ -145,3 +145,124 @@ fn test_dnp3_noise_scan_limit() {
         .to_string()
         .contains("exceeded synchronization scan limit"));
 }
+
+fn pick_unused_port() -> u16 {
+    let sock = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    sock.local_addr().unwrap().port()
+}
+
+#[test]
+fn test_tcp_relay_dnp3_framing_1_byte_fragmented_reads() {
+    use std::io::Write;
+    use std::net::{TcpStream, UdpSocket};
+    use std::thread;
+    use std::time::Duration;
+
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let dest_port = receiver.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+
+    let yaml = format!(
+        r#"
+version: "1"
+instances:
+  - id: "relay-dnp3-frag"
+    streams:
+      - id: "s-dnp3-frag"
+        source:
+          transport: "tcp"
+          address: "127.0.0.1:{listen_port}"
+          framing: "dnp3"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:{dest_port}"
+"#
+    );
+
+    let config = rer::config::Config::from_yaml_str(&yaml).expect("valid config");
+    let relay = rer::relay::Relay::start(&config).expect("start relay");
+    thread::sleep(Duration::from_millis(40));
+
+    let mut client =
+        TcpStream::connect(format!("127.0.0.1:{listen_port}")).expect("connect to relay tcp");
+    client.set_nodelay(true).unwrap();
+
+    let frame = encode_dnp3_frame(0xC0, 10, 1, &[0xC0, 0x01, 0x02, 0x03]);
+    for &b in &frame {
+        client.write_all(&[b]).expect("write byte");
+        client.flush().expect("flush byte");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let mut buf = vec![0u8; 1024];
+    let (n, _) = receiver
+        .recv_from(&mut buf)
+        .expect("receive reassembled dnp3 frame");
+    assert_eq!(&buf[..n], frame.as_slice());
+
+    relay.stop();
+}
+
+#[test]
+fn test_tcp_relay_dnp3_framing_concatenated_multi_frame_reads() {
+    use std::io::Write;
+    use std::net::{TcpStream, UdpSocket};
+    use std::thread;
+    use std::time::Duration;
+
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let dest_port = receiver.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+
+    let yaml = format!(
+        r#"
+version: "1"
+instances:
+  - id: "relay-dnp3-concat"
+    streams:
+      - id: "s-dnp3-concat"
+        source:
+          transport: "tcp"
+          address: "127.0.0.1:{listen_port}"
+          framing: "dnp3"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:{dest_port}"
+"#
+    );
+
+    let config = rer::config::Config::from_yaml_str(&yaml).expect("valid config");
+    let relay = rer::relay::Relay::start(&config).expect("start relay");
+    thread::sleep(Duration::from_millis(40));
+
+    let mut client =
+        TcpStream::connect(format!("127.0.0.1:{listen_port}")).expect("connect to relay tcp");
+    client.set_nodelay(true).unwrap();
+
+    let f1 = encode_dnp3_frame(0xC0, 10, 1, &[0xC0, 0x01]);
+    let f2 = encode_dnp3_frame(0xC0, 11, 2, &[0xC1, 0x02, 0x03]);
+    let f3 = encode_dnp3_frame(0xC0, 12, 3, &[0xC2, 0x04, 0x05, 0x06]);
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&f1);
+    batch.extend_from_slice(&f2);
+    batch.extend_from_slice(&f3);
+    client.write_all(&batch).expect("write concatenated frames");
+    client.flush().expect("flush");
+
+    let mut buf = vec![0u8; 1024];
+    for expected in [&f1, &f2, &f3] {
+        let (n, _) = receiver
+            .recv_from(&mut buf)
+            .expect("receive individual dnp3 frame");
+        assert_eq!(&buf[..n], expected.as_slice());
+    }
+
+    relay.stop();
+}
