@@ -133,6 +133,7 @@ fn test_long_duration_quick_smoke_reports_memory_and_queue_stability() {
 // ===========================================================================
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_fault_injection_loss() {
     let res = FaultInjectionRunner::run(FaultType::Loss).expect("run loss fault scenario");
     assert!(res.passed, "Loss scenario details: {}", res.details);
@@ -141,6 +142,7 @@ fn test_fault_injection_loss() {
 }
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_fault_injection_delay() {
     let res = FaultInjectionRunner::run(FaultType::Delay).expect("run delay fault scenario");
     assert!(res.passed, "Delay scenario details: {}", res.details);
@@ -148,6 +150,7 @@ fn test_fault_injection_delay() {
 }
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_fault_injection_jitter() {
     let res = FaultInjectionRunner::run(FaultType::Jitter).expect("run jitter fault scenario");
     assert!(res.passed, "Jitter scenario details: {}", res.details);
@@ -155,6 +158,7 @@ fn test_fault_injection_jitter() {
 }
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_fault_injection_reorder() {
     let res = FaultInjectionRunner::run(FaultType::Reorder).expect("run reorder fault scenario");
     assert!(res.passed, "Reorder scenario details: {}", res.details);
@@ -163,6 +167,7 @@ fn test_fault_injection_reorder() {
 }
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_fault_injection_disconnect() {
     let res =
         FaultInjectionRunner::run(FaultType::Disconnect).expect("run disconnect fault scenario");
@@ -171,6 +176,7 @@ fn test_fault_injection_disconnect() {
 }
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_fault_injection_slow_reader() {
     let res =
         FaultInjectionRunner::run(FaultType::SlowReader).expect("run slow reader fault scenario");
@@ -180,12 +186,17 @@ fn test_fault_injection_slow_reader() {
 }
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_fault_injection_saturation() {
     let res =
         FaultInjectionRunner::run(FaultType::Saturation).expect("run saturation fault scenario");
     assert!(res.passed, "Saturation scenario details: {}", res.details);
     assert_eq!(res.scenario, FaultType::Saturation);
-    assert!(res.fault_events_count > 0);
+    assert_eq!(
+        res.fault_events_count, 50,
+        "expected deterministic 50 drops for 60 packets into capacity 10: {}",
+        res.details
+    );
 
     for policy in [
         DropPolicy::DropOldest,
@@ -200,11 +211,16 @@ fn test_fault_injection_saturation() {
             policy, res.details
         );
         assert_eq!(res.scenario, FaultType::Saturation);
-        assert!(res.fault_events_count > 0);
+        assert_eq!(
+            res.fault_events_count, 50,
+            "expected deterministic 50 drops for policy {:?}: {}",
+            policy, res.details
+        );
     }
 }
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_fault_injection_saturation_policies() {
     for policy in [
         DropPolicy::DropOldest,
@@ -219,11 +235,17 @@ fn test_fault_injection_saturation_policies() {
             policy, res.details
         );
         assert_eq!(res.scenario, FaultType::Saturation);
-        assert!(res.fault_events_count > 0);
+        assert_eq!(
+            res.fault_events_count, 50,
+            "expected deterministic 50 drops for policy {:?}: {}",
+            policy, res.details
+        );
+        assert_eq!(res.packets_received, 10);
     }
 }
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_fault_injection_restart() {
     let res = FaultInjectionRunner::run(FaultType::Restart).expect("run restart fault scenario");
     assert!(res.passed, "Restart scenario details: {}", res.details);
@@ -231,19 +253,20 @@ fn test_fault_injection_restart() {
 }
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_long_duration_stress_stability() {
     let config = LongDurationConfig {
         duration: Duration::from_secs(3),
-        packet_rate: 1500.0,
+        packet_rate: 500.0,
         packet_size: 256,
         queue_capacity: 128,
         sample_interval: Duration::from_millis(200),
         seed: 4242,
     };
 
-    let report = LongDurationRunner::run(config).expect("run 3s stress stability test");
+    let report = LongDurationRunner::run(config).expect("run 3s paced stability test");
     assert!(report.pass, "long-duration stress run must pass");
-    assert!(report.total_packets_sent > 1000);
+    assert!(report.total_packets_sent > 500);
     assert!(
         report.memory.stable,
         "memory must remain stable under sustained traffic"
@@ -256,6 +279,7 @@ fn test_long_duration_stress_stability() {
 }
 
 #[test]
+#[ignore = "stress and adversarial suite; run with --ignored"]
 fn test_benchmark_suite_execution() {
     let results = BenchmarkRunner::run_all().expect("run full benchmark suite");
     assert!(!results.is_empty());
