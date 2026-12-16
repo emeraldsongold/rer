@@ -16,6 +16,13 @@ Please include:
 
 Reports will be acknowledged promptly, investigated, and coordinated through a responsible disclosure timeline.
 
+### Supported Versions
+
+| Version | Supported |
+| --- | --- |
+| `0.1.1` | Yes |
+| `< 0.1.1` | No (upgrade to `0.1.1`) |
+
 ## 2. Core Security Principles (SPEC §17)
 
 All implementations and contributions in RER must adhere to the following principles:
@@ -37,3 +44,43 @@ All implementations and contributions in RER must adhere to the following princi
 6. **Production Safety**:
    - Replay mechanisms must never replay packets to mission or production destinations without explicit operator intent.
    - Diagnostic claims must reflect observed reality and not fabricate success.
+
+## 3. Supported Security Controls (v0.1.1)
+
+RER `0.1.1` enforces the following operational and build-time security controls:
+
+- **Least-Privilege Runtime**:
+  - **Systemd / Host Packages (`.deb`, `.rpm`)**: Run under unprivileged system user/group `rer:rer` with `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, and `NoNewPrivileges=true` in `packaging/systemd/rer.service`.
+  - **Distroless Containers**: Built on `gcr.io/distroless/cc-debian12:nonroot` with no shell or package manager, running as UID:GID `65532:65532` with `--read-only`, `--cap-drop=ALL`, and `--security-opt no-new-privileges:true`.
+- **Safe-by-Default Activation**:
+  - Installing `.deb` or `.rpm` packages does not auto-enable or auto-start `rer.service`.
+  - Remote management listeners are disabled by default.
+- **Strict Input & Resource Bounds**:
+  - Configuration schemas reject unknown fields (`#[serde(deny_unknown_fields)]`) and validate transport/endpoint invariants via `rer validate`.
+  - Data-plane queues and diagnostic event ring buffers are bounded with explicit drop policies.
+  - Neither the CLI nor the management API exposes shell execution.
+- **Artifact Integrity & Supply-Chain Auditing**:
+  - Release packages and tarballs are accompanied by `SHA256SUMS` and `metadata.json`.
+  - Container releases include an SPDX 2.3 SBOM (`deploy/docker/rer.spdx.json`) and Trivy vulnerability scan report (`deploy/docker/vulnerability-scan.json`).
+
+## 4. Management API Authentication and TLS Expectations
+
+RER provides a versioned JSON management API (`v1`, `crates/rer/src/management.rs`):
+
+- **Local Unix Domain Socket (Default)**:
+  - Configuring `management.endpoint` as a local socket path (e.g., `/run/rer/mgmt.sock`) restricts access via host filesystem permissions. `management.auth_token` is optional for local sockets and, when configured, is enforced on every request.
+- **Remote Network Endpoints**:
+  - Non-loopback TCP endpoints are treated as untrusted remote endpoints (`is_untrusted_remote_endpoint`).
+  - Configuration validation **requires** both a non-empty `management.auth_token` and `management.tls` (`cert_file` and `key_file`).
+  - At startup, `ManagementServer` verifies that `tls.cert_file` and `tls.key_file` exist on disk and rejects any request missing a matching `auth_token` with an `"unauthorized"` error.
+  - **TLS Termination Expectation**: In `v0.1.1`, `ManagementServer` validates the presence of `tls.cert_file` and `tls.key_file` and enforces `auth_token` on every request, but does not perform an in-process TLS handshake on the TCP socket itself. When exposing remote management across untrusted networks, operators must terminate TLS/mTLS at an external reverse proxy, sidecar, or encrypted tunnel (or restrict management to a local Unix domain socket / loopback address).
+
+## 5. Secret Redaction Behavior
+
+- **Configuration Secrets (`SecretString`)**:
+  - Sensitive configuration fields such as `management.auth_token` are wrapped in `SecretString` (`crates/rer/src/secret.rs`).
+  - `SecretString` masks values in `Debug` (`SecretString([REDACTED])`), `Display` (`[REDACTED]`), and `Serialize` (`"[REDACTED]"`).
+  - Effective configuration commands (`rer validate --effective`, `rer inspect --effective`, and `Config::to_effective()`) always output `"[REDACTED]"` for secret fields rather than plaintext.
+- **Protocol & Diagnostic Privacy**:
+  - QUIC Connection IDs can be redacted in emitted diagnostic events by setting `quic.redact_connection_ids: true` (off by default).
+  - Diagnostic payload previews (`hex`/`ascii`) are opt-in and length-bounded, and authentication tokens are never emitted in standard logs.
