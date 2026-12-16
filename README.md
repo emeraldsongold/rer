@@ -4,9 +4,15 @@ RER (RER Engineering Relay) is an open-source, Rust-based network relay, telemet
 
 ## Current Status
 
-RER has completed **Milestone RER-F-001** (repository foundation and CI), **Milestone RER-F-002** (configuration model, validation CLI, and schema), **Milestone RER-F-003** (basic UDP relay engine, bounded queues, drop policies, and graceful shutdown), **Milestone RER-F-004** (deterministic traffic generator, verification test receiver, and unprivileged simulation harness), and **Milestone RER-F-015** (.deb, .rpm, and standalone binary packaging). The CLI summary lists commands `rer validate`, `rer inspect`, `rer run`, `rer test`, `rer status`, `rer health`, `rer streams`, `rer metrics`, `rer diagnose`, `rer replay`, and `rer version`. Packaged artifacts (`.deb`, `.rpm`, `.tar.gz`) install safe defaults, example configuration, and systemd service units.
+RER **v0.1.1** completes the initial v0.1 roadmap (`RER-F-001` through `RER-F-080`). Implemented capabilities include:
 
-Advanced transport features (TCP relays, paired streams, packet inspection, management API, and container orchestration) are defined in [`docs/SPEC.md`](docs/SPEC.md) and tracked in [`ROADMAP.md`](ROADMAP.md). They are scheduled for implementation in upcoming milestones.
+- **Core Relay Engine**: Bounded-memory UDP and TCP forwarding across all four transport combinations (UDP/TCP), logical interfaces with directional `tx_stream`/`rx_stream` pairing, resilient fan-out, explicit drop policies (`drop_oldest`, `drop_newest`, `reject`), IPv4/IPv6 (including scoped zone identifiers), IPv4/IPv6 multicast, and graceful `SIGINT`/`SIGTERM` shutdown.
+- **Protocol Inspection & TCP Framing**: Zero-dependency in-tree parsers and passive inspectors for **CCSDS**, **BPv7**, **LTP**, **SRT**, **AX.25/KISS**, **MAVLink**, **Modbus**, **DNP3**, **MQTT**, **RTP**, and **QUIC**, plus seven TCP framing modes (`length_prefix`, `ccsds`, `mavlink`, `mqtt`, `kiss`, `modbus_tcp`, `dnp3`).
+- **Diagnostics, Capture Replay & Simulation**: Production/debug/test diagnostic modes with a bounded event ring buffer, sequence extraction and continuity tracking, versioned JSON management API (`v1`) over Unix domain sockets or authenticated TLS remote endpoints, PCAP/PCAPNG capture parsing and replay, and deterministic multi-hop simulation, benchmarking, and fault-injection suites.
+- **CLI Subcommands**: `rer validate`, `rer inspect`, `rer run`, `rer test`, `rer status`, `rer health`, `rer streams`, `rer metrics`, `rer diagnose`, `rer replay`, and `rer version`. (`rer capture` is a planned placeholder that exits with status 1; see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md).)
+- **Packaging & Deployment Targets**: `.deb`, `.rpm`, and standalone `.tar.gz` packages with systemd unit and safe defaults, non-root distroless container images ([`Dockerfile`](Dockerfile), [`deploy/docker/`](deploy/docker/)), Docker Compose topologies ([`deploy/compose/`](deploy/compose/)), and a Kubernetes Helm chart ([`deploy/helm/rer/`](deploy/helm/rer/)).
+
+Ongoing post-v0.1.1 verification, code review, and documentation milestones are tracked in [`ROADMAP.md`](ROADMAP.md) against [`docs/SPEC.md`](docs/SPEC.md).
 
 ## Documentation Index
 
