@@ -153,7 +153,20 @@ rer streams --config config.yaml --format json
 # Query active streams and runtime counters from a running instance
 rer streams --socket /tmp/relay_health.sock
 rer streams --socket /tmp/relay_health.sock --json
+
+# Query remote management endpoint with authentication token
+rer streams --endpoint 127.0.0.1:9090 --auth-token "token" --timeout 2.0 --json
 ```
+
+Options:
+- `FILE`: Path to YAML configuration file (positional argument).
+- `--config <FILE>` (`-c`): Path to YAML configuration file (alternative flag).
+- `--socket <PATH>`: Path to Unix domain socket for querying a running instance (falls back to `RER_MGMT_SOCKET` or `/tmp/relay_health.sock`).
+- `--endpoint <ENDPOINT>`: Remote management endpoint for querying a running instance (e.g. `127.0.0.1:9090`).
+- `--auth-token <TOKEN>`: Authentication token for management probe.
+- `--timeout <SECONDS>`: Timeout in seconds to wait for response (default: `2.0`).
+- `--format <FORMAT>` (`-f`): Output format: `text` (default) or `json`.
+- `--json`: Machine-readable JSON output (convenience alias for `--format json`).
 
 The output highlights directional pairings, stream endpoints, transports, and configuration context notes (SPEC §6).
 
@@ -170,11 +183,14 @@ rer metrics --socket /tmp/relay_health.sock --json
 
 # OpenMetrics / Prometheus exposition format
 rer metrics --socket /tmp/relay_health.sock --format prometheus
+
+# Query remote management endpoint with authentication token
+rer metrics --endpoint 127.0.0.1:9090 --auth-token "token" --timeout 2.0 --format prometheus
 ```
 
 Options:
 - `--socket <PATH>`: Path to Unix domain socket for metrics probe (default: `/tmp/relay_health.sock`).
-- `--endpoint <ENDPOINT>`: Remote management endpoint for metrics probe.
+- `--endpoint <ENDPOINT>`: Remote management endpoint for metrics probe (e.g. `127.0.0.1:9090`).
 - `--auth-token <TOKEN>`: Authentication token for management probe.
 - `--timeout <SECONDS>` (`-t`): Timeout in seconds to wait for metrics response (default: `2.0`).
 - `--format <FORMAT>` (`-f`): Output format: `text` (default), `json`, or `prometheus`.
@@ -228,6 +244,18 @@ rer replay capture.pcap --destination 127.0.0.1:5000 --pps 500
 # Replay over TCP transport
 rer replay capture.pcap --destination 127.0.0.1:5000 --transport tcp
 
+# Filter captured packets by stream, source, destination, or endpoint
+rer replay capture.pcap --destination 127.0.0.1:5000 --stream "192.168.1.10:5000->192.168.1.20:5001"
+rer replay capture.pcap --destination 127.0.0.1:5000 --src 192.168.1.10 --dst 192.168.1.20:5001
+rer replay capture.pcap --destination 127.0.0.1:5000 --endpoint 192.168.1.10:5000
+
+# Replay a bounded time window or packet count
+rer replay capture.pcap --destination 127.0.0.1:5000 --start-time 5.0 --end-time 15.0 --max-packets 1000
+rer replay capture.pcap --destination 127.0.0.1:5000 --duration 10.0
+
+# Explicitly allow replaying to a non-test/production endpoint
+rer replay capture.pcap --destination 10.0.1.50:5000 --allow-non-test-destinations
+
 # Output replay statistics as JSON
 rer replay capture.pcap --destination 127.0.0.1:5000 --max-rate --json
 rer replay capture.pcap --destination 127.0.0.1:5000 --format json
@@ -238,11 +266,20 @@ Options:
 - `--capture <FILE>` (`-c`): Path to PCAP or PCAPNG capture file (alternative flag).
 - `--destination <ENDPOINT>` (`-d`): Explicit destination endpoint for replayed packets (e.g. `127.0.0.1:5000`). By default, non-test/production endpoints are refused for safety unless `--allow-non-test-destinations` is supplied.
 - `--transport <TRANSPORT>` (`-t`): Destination transport protocol: `udp` (default) or `tcp`.
-- `--speed <MULTIPLIER>`: Replay speed multiplier (1.0 = original timing, >1.0 = faster, <1.0 = slower, 0 = max rate, default: `1.0`).
+- `--speed <MULTIPLIER>`: Replay speed multiplier (`1.0` = original timing, `>1.0` = faster, `<1.0` = slower, `0` = max rate; default: `1.0`).
 - `--max-rate`: Replay at maximum feasible rate without timing delays (equivalent to `--speed 0`).
 - `--pps <RATE>`: Maximum rate limit in packets per second (optional throttle).
-- `--json`: Machine-readable JSON output (convenience alias for `--format json`).
+- `--stream <STREAM>`: Filter by stream identifier or 5-tuple.
+- `--src <SRC>`: Filter by source endpoint or IP in capture.
+- `--dst <DST>`: Filter by destination endpoint or IP in capture.
+- `--endpoint <ENDPOINT>`: Filter by endpoint (matches either source or destination).
+- `--start-time <SECONDS>`: Replay packets starting at or after relative time in seconds.
+- `--end-time <SECONDS>`: Replay packets up to relative time in seconds.
+- `--duration <SECONDS>`: Maximum duration of replay session in seconds.
+- `--max-packets <COUNT>`: Maximum number of packets to inject.
+- `--allow-non-test-destinations` (alias `--allow-production`): Allow replaying to non-test/production endpoints (bypasses safety check).
 - `--format <FORMAT>` (`-f`): Output format for replay report: `text` (default) or `json`.
+- `--json`: Machine-readable JSON output (convenience alias for `--format json`).
 
 ## Network Simulation and Verification Testing (`rer test`)
 
