@@ -2,18 +2,24 @@
 
 This document tracks known limitations, pending features, and current operational constraints for RER (RER Engineering Relay).
 
-## 1. Project Phase: Diagnostics & Hardening (Milestones RER-F-007, RER-F-010, RER-F-017, RER-F-018)
+## 1. Release Status: v0.1.1 (Milestones RER-F-001 through RER-F-080)
 
-RER has completed Milestone RER-F-001 (repository foundation and CI), Milestone RER-F-002 (configuration model, validation CLI, and schema), Milestone RER-F-003 (basic UDP relay engine, bounded queues, drop policies, graceful shutdown, and tests), Milestone RER-F-004 (deterministic traffic generator, verification test receiver, loss/duplication/reorder reporting as JSON, and unprivileged simulation harness), Milestone RER-F-005 (TCP stream forwarding, four UDP/TCP transport combinations, explicit framing, reconnect with backoff, destination outage resilience, and slow-reader backpressure), Milestone RER-F-006 (logical interfaces with one or two directional streams in YAML and CLI `rer streams` output, independent directional counters, endpoints, errors and routing, tested fan-out resilience with destination error isolation, pairing documented as configuration context, and multiple simultaneous interfaces running in a single instance), Milestone RER-F-007 (versioned JSON management API approved by owner, local Unix domain socket default, authenticated/encrypted remote management, data plane fault isolation from management failures, `rer status`, `rer streams` and `rer metrics` reporting health, version, stream state and counters with JSON output, separation of read-only operations from behavior-changing ones, and prohibition of arbitrary shell commands or code execution), Milestone RER-F-010 (multi-instance topology simulation, deterministic PRNG seeds, per-hop observation correlation with unique run IDs, divergence point identification, unreachable relay handling yielding incomplete/unknown, and downstream delivery verification), Milestone RER-F-013 (Docker image and Docker Compose deployment), Milestone RER-F-014 (Helm chart and Kubernetes deployment tests), Milestone RER-F-015 (.deb, .rpm and standalone binary packaging), Milestone RER-F-017 (repeatable benchmark definitions with environment-labelled baselines, empirical before-and-after measured data, long-duration memory and queue stability testing, and adversarial fault-injection scenarios running outside the unprivileged suite), and Milestone RER-F-018 (legacy OS compatibility experiments and documented results in PLATFORM_SUPPORT.md).
+RER **v0.1.1** completes the initial v0.1 roadmap (`RER-F-001` through `RER-F-080`), including:
+- Core UDP/TCP relay engine across all four transport combinations, bounded queues, explicit drop policies, fan-out resilience, logical interfaces, IPv4/IPv6 (including scoped zone identifiers), IPv4/IPv6 multicast, and graceful `SIGINT`/`SIGTERM` shutdown.
+- Zero-dependency in-tree protocol parsers and passive inspectors for **CCSDS**, **BPv7**, **LTP**, **SRT**, **AX.25/KISS**, **MAVLink**, **Modbus**, **DNP3**, **MQTT**, **RTP**, and **QUIC**, plus seven TCP framing modes (`length_prefix`, `ccsds`, `mavlink`, `mqtt`, `kiss`, `modbus_tcp`, `dnp3`).
+- Production/debug/test diagnostic modes with a bounded event ring buffer, sequence continuity tracking, opt-in length-bounded hex/ASCII previews, and versioned JSON management API (`v1`) over UDS or TLS+token remote endpoints.
+- Offline PCAP/PCAPNG capture parsing and `rer replay`, deterministic multi-hop simulation, benchmarking, and fault-injection suites (`rer test`).
+- `.deb`, `.rpm`, and `.tar.gz` packaging with systemd unit, non-root distroless Docker/Compose deployments, Kubernetes Helm chart, and legacy OS compatibility evaluation.
 
-## 2. Unimplemented Features (By Design for Current Milestone)
-- **Diagnostic Logging & Inspection (`RER-F-008`, `RER-F-009`)**:
-  All three operational diagnostic modes—production, debug, and test mode—are implemented (RER-F-026, RER-F-027, RER-F-028):
-  - **Production mode**: Quiet by default; no per-packet forwarding log output; maintains a bounded recent-event buffer; records significant failures, queue drops, and health transitions.
-  - **Debug mode**: Emits detailed per-packet lifecycle events (received, accepted, routed-or-queued, send-attempted, and send-succeeded) with stream IDs, timestamps, endpoints, and packet lengths.
-  - **Test mode**: Executes a bounded diagnostic run with documented maximums (up to 86,400 seconds duration and up to 1,000,000 events); stamps every event with the configured correlation ID; ends upon reaching expiry or event limits, records the termination reason, and automatically returns the instance to its prior diagnostic level.
-  - **Management API diagnostics query**: Read-only `events` / `recent_events` operation exposes bounded recent diagnostic events (newest last), dropped-event count, current mode, and expiry.
-  Runtime mode modification is out of scope (mode and bounds are established via configuration). Sequence extraction (offset, width, byte order), sequence continuity tracking (gap, duplicate, out-of-order, rollover detection), opt-in length-bounded hex/ASCII previews, and per-stream sequence inspection via `rer inspect` (text and JSON) are implemented (RER-F-009).
+## 2. Unimplemented Features and Operational Constraints
+
+- **Live Packet Capture (`rer capture`)**:
+  `rer capture` is currently a planned placeholder subcommand (exits with status `1`, referencing `RER-F-011` and `KNOWN_ISSUES.md`). Offline PCAP/PCAPNG capture file parsing and `rer replay` are implemented.
+- **Runtime Diagnostic Mode Switching**:
+  All three diagnostic operational modes (`production`, `debug`, and `test`, bounded up to 86,400 seconds and 1,000,000 events) and sequence inspection (`rer inspect`, `rer diagnose`) are implemented. Operational mode and bounds are established via configuration; dynamic runtime switching of the operational mode is out of scope.
+- **Kernel Source-Specific Multicast (SSM)**:
+  RER implements portable Any-Source Multicast (ASM) via `IP_ADD_MEMBERSHIP` and `IPV6_ADD_MEMBERSHIP` rather than kernel-level SSM (`IP_ADD_SOURCE_MEMBERSHIP` / `MCAST_JOIN_SOURCE_GROUP`), using application-level source filtering where required (see [`PLATFORM_SUPPORT.md`](PLATFORM_SUPPORT.md)).
+
 
 ## 3. Tooling and CI Tracking
 

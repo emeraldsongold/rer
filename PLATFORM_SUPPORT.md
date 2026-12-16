@@ -4,13 +4,13 @@ This document details the platform support matrix for RER (RER Engineering Relay
 
 ## 1. Verified and Implemented Platform (Tier 1)
 
-At the current foundation milestone (RER-F-001), the following platform is verified in continuous integration:
+In **v0.1.1**, the following platform is verified in continuous integration:
 
 | Architecture | OS / Environment | Target Triple | Status | CI Verification |
 |---|---|---|---|---|
 | x86_64 | Linux (Ubuntu hosted runner) | `x86_64-unknown-linux-gnu` | Supported | GitHub Actions `ubuntu-latest` |
 
-All compilation, linter (`clippy`), formatting (`rustfmt`), and unit tests run cleanly on `x86_64-unknown-linux-gnu` under the stable Rust toolchain.
+All compilation, linter (`clippy`), formatting (`rustfmt`), dependency policy (`cargo-deny`), unit tests, and integration test suites run cleanly on `x86_64-unknown-linux-gnu` under the stable Rust toolchain.
 
 ## 2. Target Platforms and Packaged Formats (Milestone RER-F-015)
 
@@ -30,6 +30,12 @@ The official targets for releases (SPEC §4, §16) are:
 | `.tar.gz` | `x86_64`, `aarch64` | Portable Linux | `rer-<version>-linux-<arch>.tar.gz` | Included in archive | Included in archive |
 
 Packages enforce safe defaults: service units are not automatically started or enabled upon installation, upgrades preserve operator configuration under `/etc/rer/`, and package removal retains state and configuration to prevent silent data loss.
+
+### Container and Kubernetes Deployment Targets (RER-F-013, RER-F-014)
+
+- **OCI / Docker Images (`Dockerfile`, `deploy/docker/`)**: Multi-architecture (`linux/amd64`, `linux/arm64`) minimal distroless runtime (`gcr.io/distroless/cc-debian12:nonroot`, UID/GID `65532:65532`), zero added Linux capabilities (`cap_drop: ALL`), no shell or package manager in the runtime image, and native application healthcheck (`["/usr/local/bin/rer", "health"]`).
+- **Docker Compose (`deploy/compose/`)**: Validated single-instance (`docker-compose.single.yml`) and multi-hop relay-chain (`docker-compose.relay-chain.yml`) topologies.
+- **Kubernetes Helm Chart (`deploy/helm/rer/`)**: Parameterized chart with `values.schema.json`, hardened non-root `securityContext`, configurable services/ports, liveness/readiness probes, and smoke-test tooling (`deploy/helm/smoke-test.sh`).
 
 ## 3. Best-Effort Compatibility Targets (Milestone RER-F-018)
 

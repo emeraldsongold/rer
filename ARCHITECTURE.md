@@ -6,39 +6,54 @@ This document details the architecture of RER (RER Engineering Relay), distingui
 
 RER is designed to connect, observe, test, and diagnose telemetry and command traffic across heterogeneous Linux networks, containers, and multi-hop relay topologies. Rather than acting solely as a passive forwarder, RER provides deep diagnostic visibility into packet paths, sequence continuity, transport boundaries, and relay decisions.
 
-## 2. Implemented Architecture (Milestones RER-F-001, RER-F-002, RER-F-003)
+## 2. Implemented Architecture (v0.1.1)
 
-At the current stage, the implemented architecture consists of the workspace scaffold, CI quality gates, configuration/validation, and the basic UDP relay subsystem:
+In **v0.1.1** (`RER-F-001` through `RER-F-080`), the implemented architecture encompasses the workspace scaffold, CI quality gates, strict configuration/validation, UDP and TCP relay engines with framing, IPv4/IPv6 and multicast support, protocol-aware inspection, bounded diagnostics, versioned management API, capture replay, simulation/fault-injection harness, and deployment packaging:
 
 ```
 rer/
-├── Cargo.toml             # Virtual workspace configuration and shared package metadata
+├── Cargo.toml             # Virtual workspace configuration and shared package metadata (v0.1.1)
 ├── Cargo.lock             # Deterministic dependency lockfile
+├── Dockerfile             # Multi-arch non-root distroless container build
 ├── rust-toolchain.toml    # Toolchain specification (channel: stable, clippy, rustfmt)
 ├── crates/
 │   └── rer/               # Core executable and library entry point
 │       ├── Cargo.toml     # Member manifest inheriting workspace metadata
 │       ├── src/
-│       │   ├── lib.rs     # Library interface (exposes version, config, relay, and secret models)
-│       │   ├── main.rs    # Executable entry point
-│       │   ├── cli.rs     # CLI command parsing and handlers (run, validate, inspect, version)
-│       │   ├── config.rs  # Strict YAML models, semantic validation, and schema generation
-│       │   ├── relay.rs   # UDP relay engine, bounded queues, drop policies, and counters
-│       │   ├── secret.rs  # SecretString wrapper protecting sensitive parameters
-│       │   └── signals.rs # POSIX SIGINT and SIGTERM graceful shutdown handlers
-│       └── tests/
-│           ├── cli_tests.rs          # CLI blackbox tests (rer validate, inspect, version)
-│           ├── config_validation.rs  # Schema, example validation, and rejection tests
-│           └── udp_relay_tests.rs    # Loopback UDP forwarding, queues, error resilience, and signals
+│       │   ├── lib.rs         # Library interface exporting all public modules and types
+│       │   ├── main.rs        # Executable entry point
+│       │   ├── cli.rs         # CLI parser and subcommands (validate, inspect, version, run, health, status, diagnose, streams, metrics, capture [placeholder], replay, test)
+│       │   ├── config.rs      # Strict YAML models, semantic validation, and JSON schema generation
+│       │   ├── relay.rs       # UDP/TCP relay engine, bounded queues, drop policies, IPv6/multicast, and counters
+│       │   ├── framing.rs     # TCP framing engine (length_prefix, ccsds, mavlink, mqtt, kiss, modbus_tcp, dnp3)
+│       │   ├── diagnostics.rs # Production/debug/test modes, bounded event ring buffer, and sequence tracking
+│       │   ├── management.rs  # Versioned JSON management API (v1) over UDS or TLS+token remote endpoints
+│       │   ├── health.rs      # Lightweight health probe client/server support
+│       │   ├── capture.rs     # PCAP/PCAPNG capture file parser and packet decoder
+│       │   ├── replay.rs      # Timed/throttled capture replay engine over UDP/TCP
+│       │   ├── secret.rs      # SecretString wrapper protecting sensitive parameters
+│       │   ├── signals.rs     # POSIX SIGINT and SIGTERM graceful shutdown handlers
+│       │   ├── sim/           # Deterministic traffic generator, receiver, harness, multi-hop topology, fault injection, benchmarks, and stability tests
+│       │   └── {ax25,bpv7,ccsds,dnp3,ltp,mavlink,modbus,mqtt,quic,rtp,srt}.rs
+│       │                      # Zero-dependency in-tree protocol parsers and passive inspectors
+│       └── tests/             # 44 integration test suites (CLI, config/schema, UDP/TCP/IPv6/multicast relay, protocols, framing, diagnostics, management, capture/replay, multi-relay, fault injection, packaging, Docker Compose, Helm, legacy compat)
+├── deploy/
+│   ├── compose/           # Docker Compose single-instance and relay-chain topologies
+│   ├── docker/            # Canonical multi-arch Dockerfile, SBOM, and vulnerability scan artifacts
+│   └── helm/rer/          # Kubernetes Helm chart with values schema and smoke tests
 ├── docs/
+│   ├── BENCHMARKS.md      # Repeatable benchmark methodology and baselines
+│   ├── CONFIGURATION.md   # YAML configuration format reference
 │   ├── SPEC.md            # Master project specification
-│   └── CONFIGURATION.md   # YAML configuration format reference
-├── examples/              # Functional example YAML configurations
+│   └── USAGE.md           # CLI usage and execution reference
+├── examples/              # Functional example YAML configurations (6 examples)
 │   ├── minimal.yaml
 │   ├── paired_streams.yaml
 │   ├── multi_instance.yaml
+│   ├── multi_interface.yaml
 │   ├── fan_out.yaml
 │   └── management_auth.yaml
+├── packaging/             # .deb, .rpm, .tar.gz build scripts, systemd unit, and compatibility tests
 └── schema/
     └── rer-config.schema.json # JSON Schema for RER configuration
 ```
@@ -107,23 +122,43 @@ rer/
   - `rer streams`: Displays static configuration models or active runtime stream states, endpoints, and directional interface counters.
   - `rer metrics`: Reports point-in-time packet, byte, drop, queue depth, error, and uptime counters in JSON, tabular text, or Prometheus/OpenMetrics exposition format.
 
-### 2.8 CI and Quality Pipeline
+### 2.8 Diagnostics, Sequence Tracking & Protocol Inspection (`RER-F-008`, `RER-F-009`, `RER-F-026`–`RER-F-080`)
 
-- **Hosted Execution**: Builds entirely on standard GitHub Actions Linux runners without requiring local compilation or paid infrastructure.
+- **Operational Diagnostic Modes (`diagnostics.rs`)**:
+  - **Production mode**: Quiet by default (no per-packet forwarding logs); maintains a bounded recent-event ring buffer recording significant failures, queue drops, and health transitions.
+  - **Debug mode**: Emits structured per-packet lifecycle events (`received`, `accepted`, `routed_or_queued`, `send_attempted`, `send_succeeded`) with stream IDs, timestamps, endpoints, and packet lengths.
+  - **Test mode**: Bounded diagnostic run (up to 86,400 seconds and 1,000,000 events) stamping events with a configured correlation ID and reverting automatically on expiry or limit.
+  - **CLI & API**: `rer diagnose` queries recent diagnostic events via the management API; `rer inspect` reports sequence continuity (gaps, duplicates, out-of-order, rollovers) and opt-in length-bounded hex/ASCII payload previews.
+- **Zero-Dependency Protocol Parsers & Passive Inspectors**:
+  - In-tree parsers and inspectors for **CCSDS** (`ccsds.rs`), **BPv7** (`bpv7.rs`), **LTP** (`ltp.rs`), **SRT** (`srt.rs`), **AX.25/KISS** (`ax25.rs`), **MAVLink** (`mavlink.rs`), **Modbus** (`modbus.rs`), **DNP3** (`dnp3.rs`), **MQTT** (`mqtt.rs`), **RTP** (`rtp.rs`), and **QUIC** (`quic.rs`).
+  - **TCP Framing Modes (`framing.rs`)**: Supports `length_prefix` (4-byte big-endian default), `ccsds`, `mavlink`, `mqtt`, `kiss`, `modbus_tcp`, and `dnp3`.
+
+### 2.9 Capture Parsing & Replay (`capture.rs`, `replay.rs`)
+
+- Parses offline **PCAP** and **PCAPNG** capture files (`capture.rs`) and replays captured packets over UDP or TCP (`replay.rs`) via `rer replay` with original timing, speed multipliers, max-rate throttling, or unthrottled bursts.
+
+### 2.10 Packaging & Deployment Targets (`RER-F-013`, `RER-F-014`, `RER-F-015`)
+
+- **OS Packages (`packaging/`)**: `.deb`, `.rpm`, and portable `.tar.gz` artifacts built via `packaging/package.sh` with systemd service unit (`packaging/systemd/rer.service`) and safe defaults.
+- **Containers & Compose (`Dockerfile`, `deploy/docker/`, `deploy/compose/`)**: Multi-arch (`linux/amd64`, `linux/arm64`) non-root distroless image (`gcr.io/distroless/cc-debian12:nonroot`, UID/GID `65532:65532`, `cap_drop: ALL`, `rer health` probe), SBOM/vulnerability scan artifacts, and single/relay-chain Compose topologies.
+- **Kubernetes (`deploy/helm/rer/`)**: Helm chart with `values.schema.json`, hardened non-root `securityContext`, configurable services/ports, and smoke-test tooling.
+
+### 2.11 CI and Quality Pipeline
+
+- **Hosted Execution**: Builds on standard GitHub Actions Linux runners (`ubuntu-latest`) via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and tag-driven draft releases via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 - **Enforced Quality Gates**:
   - `cargo fmt --all --check`
   - `cargo check --all-targets --all-features --locked`
   - `cargo clippy --all-targets --all-features --locked -- -D warnings`
-  - `cargo test --all-features --locked`
+  - `cargo nextest run --all-features --locked --profile ci` and `cargo test --doc --all-features --locked`
+  - `cargo deny --all-features check advisories bans licenses sources`
 - **Cache Strategy**: Caching covers Cargo registry indexes, git database, and build target outputs, keyed on `cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain*', 'Cargo.lock') }}`.
 
-## 3. Planned Architecture (Roadmap Overview)
+## 3. Planned Architecture (Remaining Roadmap Scope)
 
-Future milestones (as detailed in [`docs/SPEC.md`](docs/SPEC.md) and [`ROADMAP.md`](ROADMAP.md)) will introduce the following subsystems:
+With v0.1.1 complete, the remaining unimplemented CLI feature is:
 
-1. **Diagnostic Logging & Inspection (`RER-F-008`, `RER-F-009`)**:
-   Structured diagnostic event feeds, sequence tracking, and payload inspection.
-2. **Multi-Hop Topology Emulation (`RER-F-010`, `RER-F-011`)**:
-   Deterministic multi-relay topology emulation and capture replay verification.
-3. **Container and Cloud Deployment (`RER-F-014`)**:
-   Helm charts and Kubernetes multi-cluster deployment tests.
+1. **Live Packet Capture (`rer capture`)**:
+   Currently a planned placeholder subcommand that exits with status 1 (see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)); offline PCAP/PCAPNG parsing and `rer replay` are already implemented.
+
+Ongoing post-v0.1.1 verification, code review, and documentation milestones (`RER-F-101` through `RER-F-118`) are tracked in [`ROADMAP.md`](ROADMAP.md) against [`docs/SPEC.md`](docs/SPEC.md).
