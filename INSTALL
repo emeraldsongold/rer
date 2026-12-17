@@ -23,6 +23,24 @@ All RER deployment packages and artifacts adhere to the following principles def
 - **No Silent Data Loss**: Package uninstallation retains configuration files and persistent state directories unless explicitly purged.
 - **Least Privilege**: Services run under an unprivileged user (`rer`, UID `65532` in containers) with all unnecessary Linux capabilities dropped.
 
+### Verifying Release Artifacts and Checksums (`SHA256SUMS`)
+
+Release builds (`v0.1.1`) publish binary packages and archives alongside `SHA256SUMS` and `metadata.json`. Always verify artifact integrity before installation:
+
+- **Debian/Ubuntu (`.deb`)**: `rer_0.1.1_amd64.deb`, `rer_0.1.1_arm64.deb`
+- **RPM (`.rpm`)**: `rer-0.1.1-1.x86_64.rpm`, `rer-0.1.1-1.aarch64.rpm`
+- **Portable Linux (`.tar.gz`)**: `rer-0.1.1-linux-x86_64.tar.gz`, `rer-0.1.1-linux-aarch64.tar.gz`
+
+```bash
+# Verify all downloaded artifacts listed in SHA256SUMS
+sha256sum -c SHA256SUMS
+
+# Or verify only the artifacts present in the current directory
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+Build provenance (git commit, timestamp, and per-artifact SHA-256 digests) is recorded in `metadata.json`.
+
 ---
 
 ## 2. Debian / Ubuntu Package Installation (`apt` and `deb`)
@@ -89,7 +107,14 @@ sudo systemctl status rer
   # or
   sudo dpkg -i rer_0.1.1_amd64.deb
   ```
-  The package manager recognizes `/etc/rer/rer.yaml` as a protected configuration file (`conffiles`) and will not overwrite operator changes.
+  - `/etc/rer/rer.yaml` is registered in `conffiles`, so `apt`/`dpkg` preserves operator modifications during upgrades.
+  - Persistent state under `/var/lib/rer/` and the `rer` system user/group are preserved.
+  - Upgrades do not auto-enable or auto-start `rer.service`. If the service is already active, validate the configuration and restart it:
+    ```bash
+    sudo rer validate /etc/rer/rer.yaml
+    sudo systemctl daemon-reload
+    sudo systemctl restart rer
+    ```
 
 - **Uninstallation**:
   ```bash
@@ -136,12 +161,19 @@ sudo systemctl status rer
 ### Upgrading and Removal
 
 ```bash
-# Upgrade
+# Upgrade (preserves /etc/rer/rer.yaml via %config(noreplace))
 sudo dnf upgrade ./rer-0.1.1-1.x86_64.rpm
 
-# Remove package (preserves config in /etc/rer/)
+# Validate configuration and restart service if running
+sudo rer validate /etc/rer/rer.yaml
+sudo systemctl daemon-reload
+sudo systemctl restart rer
+
+# Remove package (preserves config in /etc/rer/ and state in /var/lib/rer/)
 sudo dnf remove rer
 ```
+
+During RPM upgrades, `/etc/rer/rer.yaml` is marked `%config(noreplace)` so existing operator edits are retained (any new upstream default is written alongside as `/etc/rer/rer.yaml.rpmnew`).
 
 ---
 
@@ -188,6 +220,21 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now rer.service
 ```
 
+### Upgrading Portable Installations
+
+To upgrade an existing portable installation without overwriting `/etc/rer/rer.yaml`:
+
+```bash
+# Verify the new archive checksum, extract, and replace only the binary and unit file
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf rer-0.1.1-linux-x86_64.tar.gz
+sudo cp rer-0.1.1-linux-x86_64/bin/rer /usr/bin/rer
+sudo cp rer-0.1.1-linux-x86_64/systemd/rer.service /etc/systemd/system/rer.service
+sudo rer validate /etc/rer/rer.yaml
+sudo systemctl daemon-reload
+sudo systemctl restart rer.service
+```
+
 ---
 
 ## 5. Docker Container Deployment (`docker`)
@@ -197,6 +244,13 @@ RER publishes minimal, hardened, multi-architecture distroless container images 
 ### Container Image
 
 - `ghcr.io/emeraldsongold/rer:0.1.1`
+
+Verify the pulled image digest if pinning immutable deployments:
+
+```bash
+docker pull ghcr.io/emeraldsongold/rer:0.1.1
+docker image inspect --format='{{index .RepoDigests 0}}' ghcr.io/emeraldsongold/rer:0.1.1
+```
 
 ### Running the Container
 
@@ -215,15 +269,30 @@ docker run -d \
   ghcr.io/emeraldsongold/rer:0.1.1
 ```
 
-### Security Options Breakdown
+### Non-Root Container Options & Security Breakdown
 
-- `--read-only`: Mounts the container root filesystem as read-only.
-- `--cap-drop=ALL`: Drops all Linux kernel capabilities from the process.
+- `-u 65532:65532`: Runs as the unprivileged `nonroot` user (the image default). You may override `-u <uid>:<gid>` to match host bind-mount ownership; avoid `0:0` (`root`).
+- `--read-only`: Mounts the container root filesystem as read-only. Add `--tmpfs /tmp:rw,noexec,nosuid,size=16m` if a workload needs writable scratch space (e.g., temporary health/management sockets).
+- `--cap-drop=ALL`: Drops all Linux kernel capabilities from the process. Because `CAP_NET_BIND_SERVICE` is dropped, bind unprivileged container ports (`>= 1024`, such as `5000/udp`) and map host ports with `-p`.
 - `--security-opt no-new-privileges:true`: Disallows privilege escalation via setuid/setgid binaries.
-- `-u 65532:65532`: Runs as the unprivileged `nonroot` user.
 - `-p 5000:5000/udp`: Maps host UDP port 5000 to container UDP port 5000 for telemetry routing.
-- `-v /etc/rer/rer.yaml:/etc/rer/rer.yaml:ro`: Mounts local host configuration as read-only.
-- `-v rer-state:/var/lib/rer`: Mounts a named volume for persistent application state.
+- `-v /etc/rer/rer.yaml:/etc/rer/rer.yaml:ro`: Mounts local host configuration as read-only (ensure host file permissions allow read access by UID `65532`, e.g., `0644`).
+- `-v rer-state:/var/lib/rer`: Mounts a named volume for persistent application state (if using a host directory instead, ensure ownership/permissions allow write access by UID `65532`).
+
+### Upgrading the Container
+
+1. Validate your host configuration against the new image before cutover:
+   ```bash
+   docker pull ghcr.io/emeraldsongold/rer:0.1.1
+   docker run --rm \
+     -v /etc/rer/rer.yaml:/etc/rer/rer.yaml:ro \
+     ghcr.io/emeraldsongold/rer:0.1.1 validate /etc/rer/rer.yaml
+   ```
+2. Stop the existing container (RER traps `SIGTERM` for graceful queue flush) and start the new container reusing the `rer-state` volume:
+   ```bash
+   docker stop rer && docker rm rer
+   # Re-run `docker run -d ... ghcr.io/emeraldsongold/rer:0.1.1`
+   ```
 
 ### Verifying Container Health
 
