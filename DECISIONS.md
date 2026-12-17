@@ -82,7 +82,7 @@ The project owner approved the design for the versioned JSON management API, its
 1. **Transports**:
    - **Local Management (Default)**: Enabled by default using local Unix-domain sockets (UDS, default `/tmp/relay_health.sock` or instance-configured endpoint). Protected by host filesystem permissions, with optional `auth_token`.
    - **Remote Management**: Off by default. Configuration validation (`Config::validate`) requires both `auth_token` and `tls` (`cert_file`, `key_file`) for untrusted/non-loopback remote endpoints, and `ManagementServer::start_from_config` only starts a remote listener when both are configured and the certificate/key files exist on disk. **v0.1.1 Implementation Note**: `ManagementServer::start_remote_internal` currently binds a plain `TcpListener` and exchanges newline-delimited JSON with `auth_token` verification without performing an in-process TLS handshake (no TLS library is included in `Cargo.toml`). Operators exposing remote management over untrusted networks must terminate TLS in front of RER (e.g., via a local reverse proxy or SSH/mTLS tunnel) until native TLS transport is added.
-   - **Metrics Endpoint**: Optional HTTP endpoint (`MetricsServer`, default `127.0.0.1:9100`, path `/metrics`) serving Prometheus/OpenMetrics text on `GET`.
+   - **Metrics Endpoint**: Optional HTTP endpoint (`MetricsServer`, default `127.0.0.1:9100`, path `/metrics`, `500 ms` read/write timeouts) serving Prometheus/OpenMetrics text on `GET`.
 2. **Versioned JSON Protocol (`MGMT_API_VERSION = "v1"`)**:
    - Newline-delimited JSON with an explicit version envelope (`"version": "v1"`) on all requests and responses. Mismatched or unsupported API versions return a structured `unsupported_version` error without affecting relay state.
    - Request structure: `{"version": "v1", "action": "<action>", "auth_token": "...", "role": "...", "params": { ... }}` (`auth_token`, `role`, and `params` are optional).
@@ -93,7 +93,7 @@ The project owner approved the design for the versioned JSON management API, its
    - `BehaviorChanging` actions (`role: "readonly"` is rejected with `permission_denied`): `set_log_level` and `trigger_test` are recognized by the wire protocol and return structured acknowledgment payloads, but in v0.1.1 they are protocol-level stubs that do not dynamically alter the relay's configured operational mode or schedule background test runs (dynamic runtime mode switching is out of scope; see `KNOWN_ISSUES.md`).
    - Strict prohibition against arbitrary shell commands and code execution: actions containing `exec`, `shell`, `sh`, `bash`, `cmd`, `run`, `eval`, or `system` are explicitly denied with `forbidden`.
 4. **Data-Plane Isolation and Fault Containment**:
-   - The management plane executes in background threads isolated from the packet forwarding loops, with bounded socket timeouts (200 ms read, 2 s write).
+   - The management plane executes in background threads isolated from the packet forwarding loops, with bounded socket timeouts (`50 ms` read / `2 s` write on local UDS; `200 ms` read / `2 s` write on remote TCP).
    - Connection handling wraps request execution in panic catches (`std::panic::catch_unwind`). Client disconnects, malformed JSON, timeouts, and management thread panics cannot disrupt packet forwarding or corrupt relay counters.
 
 ### Consequences

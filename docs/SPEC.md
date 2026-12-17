@@ -155,23 +155,23 @@ Never report downstream delivery solely because a local socket send succeeded. T
 
 Every RER instance provides an optional management plane (`crates/rer/src/management.rs`) isolated from the data forwarding plane.
 
-The management plane is never required for normal forwarding, and management failures cannot take down the data plane: background threads handle connections with bounded socket timeouts (200 ms read, 2 s write) and wrap request processing in `std::panic::catch_unwind`.
+The management plane is never required for normal forwarding, and management failures cannot take down the data plane: background threads handle connections with bounded socket timeouts (`50 ms` read / `2 s` write on local UDS; `200 ms` read / `2 s` write on remote TCP) and wrap request processing in `std::panic::catch_unwind`.
 
 ### Implemented Wire Protocol (`MGMT_API_VERSION = "v1"`)
 
-- **Framing**: Newline-delimited JSON over a local Unix-domain socket (default `/tmp/relay_health.sock`, active by default) or an optional remote TCP endpoint (off by default).
+- **Framing**: Newline-delimited JSON over a local Unix-domain socket (default `DEFAULT_MANAGEMENT_SOCKET = "/tmp/relay_health.sock"`, active by default) or an optional remote TCP endpoint (off by default).
 - **Request envelope**: `{"version": "v1", "action": "<action>", "auth_token": "...", "role": "...", "params": { ... }}` (`auth_token`, `role`, and `params` are optional). Unsupported versions return `unsupported_version`.
 - **Response envelope**: `{"version": "v1", "status": "ok"|"error", "action": "...", "data": { ... }, "error": { "code": "...", "message": "..." }}`, plus top-level `uptime_seconds` and `streams` fields where applicable for legacy `HealthReport` compatibility.
 - **Implemented `ReadOnly` actions**:
   - `status`, `health`, `streams`, `metrics`, `version`
   - `inspect` (returns per-stream `SequenceState`s via `InspectReport`)
-  - `events` / `recent_events` / `diagnostics` (returns bounded `DiagnosticEventsReport`, default limit `100`, max `1000`)
+  - `events` / `recent_events` / `diagnostics` (returns bounded `DiagnosticEventsReport`, `DEFAULT_EVENTS_LIMIT = 100`, `MAX_EVENTS_LIMIT = 1000`)
   - Note: `inspect_config` is classified as `ReadOnly` in `OperationType` but is not dispatched in `process_management_request` (returns `invalid_action`); configuration inspection is performed via `rer inspect` and `rer validate --effective`.
 - **`BehaviorChanging` actions** (`role: "readonly"` is rejected with `permission_denied`):
   - `set_log_level` and `trigger_test` are accepted by the wire protocol and return structured acknowledgment payloads, but in v0.1.1 they are protocol-level stubs that do not dynamically alter the configured operational mode or schedule background test runs (dynamic runtime mode switching is out of scope; see [`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md)).
 - **Forbidden actions**: Any action containing `exec`, `shell`, `sh`, `bash`, `cmd`, `run`, `eval`, or `system` is rejected with `forbidden`.
 - **Remote management security**: `Config::validate` requires `auth_token` and `tls` (`cert_file`, `key_file`) for untrusted/non-loopback remote endpoints, and `ManagementServer::start_from_config` starts the remote listener only when both are configured and the certificate/key files exist on disk. **v0.1.1 Transport Caveat**: `ManagementServer::start_remote_internal` currently binds a plain `TcpListener` and exchanges newline-delimited JSON with `auth_token` verification without performing an in-process TLS handshake; operators exposing remote management beyond loopback must terminate TLS externally (e.g., via a local reverse proxy or tunnel) until native TLS transport is implemented.
-- **Metrics endpoint**: Optional `MetricsServer` (`metrics.endpoint`, default `127.0.0.1:9100`, `metrics.path`, default `/metrics`) serves Prometheus/OpenMetrics text over HTTP (`GET`).
+- **Metrics endpoint**: Optional `MetricsServer` (`metrics.endpoint`, default `127.0.0.1:9100`, `metrics.path`, default `/metrics`, `500 ms` read/write timeouts) serves Prometheus/OpenMetrics text over HTTP (`GET`).
 
 ## 10. Production, debug, and test modes
 
@@ -179,7 +179,7 @@ RER supports three statically configured diagnostic profiles (`OperationalMode` 
 
 - **Production mode** (default): Quiet by default (no per-packet forwarding logs), maintains counters and a bounded recent-event ring buffer (`DiagnosticBuffer`), and records significant failures and health transitions without logging payload contents or secrets.
 - **Debug mode**: Emits structured per-packet lifecycle events (`received`, `accepted`, `routed_or_queued`, `send_attempted`, `send_succeeded`) with stream IDs, timestamps, endpoints, packet lengths, sequence info, drop/error reasons, and opt-in length-bounded hex/ASCII previews (`max_preview_bytes`).
-- **Test mode**: Collects bounded events (up to 86,400 seconds and 1,000,000 events) stamped with a correlation ID, reverting to the prior mode upon expiry or limit.
+- **Test mode**: Collects bounded events (defaults: `DEFAULT_TEST_DURATION_SECONDS = 300`, `DEFAULT_TEST_MAX_EVENTS = 10_000`; upper bounds: `MAX_TEST_DURATION_SECONDS = 86_400` and `MAX_TEST_EVENTS = 1_000_000`) stamped with a correlation ID, reverting to the prior mode upon expiry or limit.
 
 All buffers and rates are bounded, dropped diagnostic events are counted (`dropped_count`), and emission is non-blocking on the forwarding path. Operational mode is configured in YAML; dynamic runtime switching is out of scope ([`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md)).
 
