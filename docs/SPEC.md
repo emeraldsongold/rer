@@ -1,32 +1,26 @@
 # RER — RER Engineering Relay
-## Master Project Specification and Step-by-Step Implementation Prompt
+## Master Project Specification (v0.1.1)
 
-You are the principal software architect and implementation agent for RER (RER Engineering Relay), an open-source, Rust-based network relay, telemetry/command routing, and distributed network-diagnostics tool.
+This document is the durable project specification for RER (RER Engineering Relay), an open-source, Rust-based network relay, telemetry/command routing, and distributed network-diagnostics tool.
 
-Your responsibility is to establish a high-quality, maintainable project and implement it incrementally. Prioritize correctness, diagnostic usefulness, reliable testing, security, portability, and simple deployment.
-
-Do not attempt to implement the entire product in one pass. First inspect the repository and environment, establish the project's durable specifications, and implement one bounded milestone at a time.
+RER prioritizes correctness, diagnostic truthfulness, reliable testing, security, portability, and simple deployment. Where a capability is planned or partially implemented in v0.1.1, this specification explicitly distinguishes implemented behavior from remaining roadmap scope (see [`ARCHITECTURE.md`](../ARCHITECTURE.md) and [`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md)).
 
 ## 1. Operating constraints
 
-The project owner wants to develop and release RER without spending money or compiling locally.
+The project owner develops and releases RER using open-source tooling and hosted CI without requiring specialized hardware or paid build infrastructure.
 
-- Use Rust.
+- Use Rust (`edition = "2021"`, `rust-version = "1.80"`, pinned to `stable` in `rust-toolchain.toml`).
 - Use GitHub as the canonical repository, issue tracker, source of truth, CI environment, and release platform.
 - Use GitHub Actions and standard free hosted capabilities available to public repositories. Verify applicable quotas and restrictions; never assume unlimited usage.
-- Use Antigravity as the primary implementation agent.
 - Use GitHub-hosted builds for Linux binaries, OS packages, Docker images, deployment artifacts, and release validation wherever feasible.
 - Docker Compose and Helm artifacts must be buildable and testable through CI without requiring paid infrastructure.
-- Windmill is a separate, self-hosted orchestration system and must be able to drive bounded development and testing workflows through supported interfaces.
-- The owner has no access to expensive aerospace hardware, specialized processors, commercial VxWorks tooling, or paid build infrastructure.
-- Do not require local compilation, specialized hardware, or paid services for routine development.
-- Do not purchase resources, activate paid services, or introduce mandatory paid dependencies.
-- If a required interface or service is unavailable, document the limitation and propose a free alternative.
-- Do not assume Antigravity exposes an API that can be called programmatically. Verify supported integration mechanisms before designing automation around it.
+- External orchestration systems (such as Windmill) may drive bounded development and testing workflows only through supported interfaces.
+- Do not require specialized aerospace hardware, commercial VxWorks tooling, or paid services for routine development or testing.
+- If a required interface or service is unavailable in a given environment, document the limitation and provide an unprivileged or offline fallback.
 
 ## 2. Product mission
 
-RER should help engineers connect, observe, test, and diagnose telemetry and command traffic across Linux hosts, containers, and multi-hop network topologies.
+RER helps engineers connect, observe, test, and diagnose telemetry and command traffic across Linux hosts, containers, and multi-hop network topologies.
 
 Its primary differentiator is not merely forwarding packets. It is answering questions such as:
 
@@ -41,121 +35,89 @@ Its primary differentiator is not merely forwarding packets. It is answering que
 
 Target users include aerospace integration and test engineers, telemetry and command-system developers, network engineers, and developers working with distributed, intermittent, or difficult-to-debug links.
 
-RER is not initially a replacement for a spacecraft ground system, a full network packet broker, or a complete Delay-Tolerant Networking implementation.
+RER is not a replacement for a spacecraft ground system, a full network packet broker, or a stateful Delay-Tolerant Networking implementation.
 
 ## 3. Licensing and attribution
 
 The project author and copyright holder is Ronald Edward Reeves Jr ([ronaldreeves.com](https://ronaldreeves.com)).
 
-Recommended license: Apache License 2.0.
+License: **Apache License 2.0** (confirmed by the project owner in [`DECISIONS.md`](../DECISIONS.md) ADR-0001, with finalized [`LICENSE`](../LICENSE) and [`NOTICE`](../NOTICE)).
 
-Before publishing or adding a final license file, ask the owner to confirm the license choice. Until confirmed, prepare the project for Apache-2.0 without falsely claiming that licensing approval has been given.
-
-The intended policy is:
+The governing policy is:
 
 - Commercial use is permitted.
 - Free use is permitted.
-- Modification, redistribution, and inclusion in commercial products are permitted under the chosen license.
-- Required copyright, license, NOTICE, and attribution information must be preserved as applicable.
+- Modification, redistribution, and inclusion in commercial products are permitted under Apache-2.0.
+- Required copyright, license, `NOTICE`, and attribution information must be preserved as applicable.
 - Clearly identify the original RER project and copyright holder (Ronald Edward Reeves Jr, [ronaldreeves.com](https://ronaldreeves.com)) in project documentation.
 - Do not impose custom attribution restrictions that could undermine standard open-source licensing without explicit owner approval and legal advice.
 - Do not promise royalties or control over downstream products unless separately agreed.
-- Track third-party dependencies and their licenses. Avoid incompatible dependencies and retain required notices.
+- Track third-party dependencies and their licenses (`deny.toml` enforced via `cargo deny`). Avoid incompatible dependencies and retain required notices.
 - The project owner retains control of official releases and project-level policy decisions.
 
 ## 4. Initial platform scope
 
-Official initial targets:
+Official Tier 1 targets (see [`PLATFORM_SUPPORT.md`](../PLATFORM_SUPPORT.md)):
 
-- Linux x86-64.
-- Linux ARM64/AArch64.
+- Linux x86-64 (`x86_64-unknown-linux-gnu`).
+- Linux ARM64/AArch64 (`aarch64-unknown-linux-gnu`).
 
-Initial supported OS baseline should be selected after reviewing Rust target requirements and the dependencies actually used. Prefer actively supported Linux distributions.
-
-Evaluate the following older systems as best-effort compatibility targets:
+Legacy systems evaluated as best-effort compatibility targets via `packaging/legacy-compat-test.sh` (`crates/rer/tests/legacy_compat_tests.rs`):
 
 - Debian 10 Buster.
-- Ubuntu 20.04.
-- RHEL 7 and compatible derivatives.
+- Ubuntu 20.04 LTS.
+- RHEL 7 and compatible derivatives (CentOS 7).
 
-Do not promise legacy compatibility solely because compilation succeeds. Test actual artifacts in suitable clean environments and document limitations. Older operating systems may no longer receive normal security support.
+Legacy compatibility is never promised solely from compilation; glibc ABI mismatches and systemd sandboxing directive differences on older distributions are documented in [`PLATFORM_SUPPORT.md`](../PLATFORM_SUPPORT.md).
 
-The project must not depend on Xiphos hardware, specialized aerospace processors, or VxWorks for its initial release. Future Xiphos and VxWorks ports may be pursued by community contributors or customer-funded work, using the portable source code as a starting point.
-
-Do not purchase hardware or commercial toolchains.
+RER does not depend on Xiphos hardware, specialized aerospace processors, or VxWorks. Future ports may be pursued by community contributors or customer-funded work using the portable source code as a starting point.
 
 ## 5. Core networking functionality
 
-Implement configurable stream forwarding with these transport combinations:
+Implemented configurable stream forwarding (`crates/rer/src/relay.rs`, `crates/rer/src/framing.rs`) across all four transport combinations:
 
 - UDP to UDP.
 - UDP to TCP.
 - TCP to UDP.
 - TCP to TCP.
 
-Requirements:
+Implemented capabilities:
 
 - Multiple simultaneous logical interfaces and directional streams.
-- Multiple inputs and outputs.
-- Fan-out to multiple destinations.
-- Multiple RER instances in a network.
-- Clear stream and instance identities.
-- Configurable endpoint addresses and ports.
-- Appropriate UDP datagram-boundary preservation.
-- Explicit TCP connection lifecycle and reconnect behavior.
-- Explicit backpressure, queue limits, and overload behavior.
-- Bounded memory usage and documented packet-drop behavior.
-- Clear handling of unavailable destinations, timeouts, disconnects, malformed configurations, and socket errors.
-- Graceful startup and shutdown.
-- No unbounded queues or silent loss under resource exhaustion.
-
-Keep transport-specific implementation details modular. Do not add protocol complexity to the core relay without a demonstrated need.
+- Multiple inputs and outputs with fan-out to multiple destinations and isolated per-destination error accounting.
+- Multiple RER instances in a topology with clear stream and instance identities.
+- IPv4 and IPv6 endpoints (bracketed literals `[::1]`, `[::]`, scoped zone identifiers via `if_nametoindex`, explicit `IPV6_V6ONLY` isolation—dual-stack requires two explicit endpoints).
+- Portable Any-Source Multicast (ASM) via `IP_ADD_MEMBERSHIP` / `IPV6_ADD_MEMBERSHIP` with configurable TTL/hop limit, interface, and loopback; kernel Source-Specific Multicast (SSM) is not implemented (see [`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md)).
+- UDP datagram-boundary preservation and 7 configurable TCP framing modes (`length_prefix` 4-byte big-endian default, `ccsds`, `mavlink`, `mqtt`, `kiss`, `modbus_tcp`, `dnp3`).
+- Explicit TCP connection lifecycle with connect/read/write timeouts and exponential-backoff reconnect.
+- Bounded memory queues (`BoundedQueue`) with `max_queue_size`, `max_packet_size`, and explicit drop policies (`drop_oldest`, `drop_newest`, `reject`)—no unbounded queues or silent drops.
+- Graceful startup (refusing invalid config) and `SIGINT`/`SIGTERM` shutdown (`crates/rer/src/signals.rs`).
 
 ## 6. Logical interfaces and paired directional streams
 
-Model common command/response paths as logical interfaces containing two related directional streams.
+Logical interfaces (`LogicalInterfaceConfig`) model related command/response or uplink/downlink paths containing one direction (`tx_stream` or `rx_stream`) or two (`tx_stream` and `rx_stream`).
 
-Examples include:
-
-- Command TX and response RX.
-- Telemetry RX and optional control TX.
-- Uplink and downlink.
-- Request and response paths across a relay pair.
-
-A logical interface may contain one direction or two. Directions can use different transport types and must have independent counters, endpoints, errors, routing, and diagnostics.
-
-Do not assume that UDP automatically associates a received datagram with a particular command or request. Pairing is a configuration and operator-context relationship unless a protocol-specific correlation mechanism is available.
-
-Make the pairing clear in YAML configuration, CLI output, diagnostics, and any future UI.
+- Directions can use different transport types and maintain independent counters, endpoints, errors, routing, and diagnostics.
+- Pairing is a configuration and operator-context relationship, **not** automatic UDP request/response correlation.
+- Pairing is surfaced in YAML configuration, `rer streams` CLI output, and management reports.
 
 ## 7. Configuration and CLI
 
-Use a documented YAML configuration format with validation, useful error messages, and example configurations.
+RER uses a strict YAML configuration format (`crates/rer/src/config.rs`, `docs/CONFIGURATION.md`) validated against `schema/rer-config.schema.json` with path-attributed error diagnostics, `SecretString` redaction (`[REDACTED]`), and example configurations in `examples/`.
 
-Provide a CLI with a consistent interface, including commands equivalent to:
+Implemented CLI subcommands (`crates/rer/src/cli.rs`, `docs/USAGE.md`):
 
-- `rer run`
-- `rer validate`
-- `rer status`
-- `rer inspect`
-- `rer diagnose`
-- `rer streams`
-- `rer metrics`
-- `rer capture`
-- `rer replay`
-- `rer test`
-- `rer version`
-
-Refine the command structure based on usability and implementation constraints, but preserve the intended capabilities.
-
-Requirements:
-
-- Validate configurations before running.
-- Provide a configuration schema where practical.
-- Show effective configuration without leaking secrets.
-- Explain invalid fields and conflicting settings clearly.
-- Provide machine-readable output, including JSON, for automation.
-- Preserve backward compatibility or provide migration guidance when configuration formats change.
+- `rer run`: Run the relay after configuration validation.
+- `rer validate`: Validate YAML configuration and optionally emit effective config (`--effective`) or JSON (`--json`).
+- `rer inspect`: Inspect static/effective configuration or query per-stream sequence/preview state from a running instance.
+- `rer diagnose`: Query recent bounded diagnostic events and operational mode from a running instance.
+- `rer status`: Query overall instance health, uptime, and aggregate/stream counters.
+- `rer streams`: Display configured or live logical interfaces and directional streams.
+- `rer metrics`: Query counters in text, JSON, or Prometheus/OpenMetrics exposition format.
+- `rer replay`: Replay packets from offline PCAP/PCAPNG captures with timing/rate controls and safe destination checks.
+- `rer test`: Run unprivileged simulation, traffic generator/receiver, fault-injection, benchmark, and long-duration stability suites.
+- `rer version`: Print version information.
+- `rer capture` *(planned placeholder)*: Exits with status `1` (see [`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md)); live packet capture is not yet implemented.
 
 ## 8. Packet inspection and diagnostic truthfulness
 
@@ -191,167 +153,84 @@ Never report downstream delivery solely because a local socket send succeeded. T
 
 ## 9. Management and diagnostics interface on every instance
 
-Every RER instance should have an optional management plane separate from mission/data traffic.
+Every RER instance provides an optional management plane (`crates/rer/src/management.rs`) isolated from the data forwarding plane.
 
-The management plane must not be required for normal forwarding. Management failures must not take down the data plane.
+The management plane is never required for normal forwarding, and management failures cannot take down the data plane: background threads handle connections with bounded socket timeouts (`50 ms` read / `2 s` write on local UDS; `200 ms` read / `2 s` write on remote TCP) and wrap request processing in `std::panic::catch_unwind`.
 
-Provide a versioned, machine-readable management API, initially using JSON. Design for a local Unix-domain socket and an optional remote management endpoint. Remote transport and authentication must be chosen based on secure, portable implementation options.
+### Implemented Wire Protocol (`MGMT_API_VERSION = "v1"`)
 
-Operations should include:
-
-- Instance status and health.
-- Version and active configuration status.
-- Logical-interface and stream state.
-- Packet and byte counters.
-- Drops, queue depth, socket errors, and relevant latency statistics.
-- Recent structured diagnostic events.
-- Test-run creation or participation, where authorized.
-- Retrieval of test results.
-- Optional runtime diagnostic-level changes.
-- Metrics access.
-- Configuration validation and safe inspection.
-
-Remote management must be authenticated and protected in transit. Never expose an unauthenticated control endpoint to an untrusted network. Bind to loopback or a Unix socket by default unless there is a clear, documented reason to choose otherwise.
-
-Use role or operation restrictions if needed to distinguish read-only diagnostics from actions that can change behavior.
-
-Do not permit management commands to inject arbitrary shell commands or execute arbitrary code.
+- **Framing**: Newline-delimited JSON over a local Unix-domain socket (default `DEFAULT_MANAGEMENT_SOCKET = "/tmp/relay_health.sock"`, active by default) or an optional remote TCP endpoint (off by default).
+- **Request envelope**: `{"version": "v1", "action": "<action>", "auth_token": "...", "role": "...", "params": { ... }}` (`auth_token`, `role`, and `params` are optional). Unsupported versions return `unsupported_version`.
+- **Response envelope**: `{"version": "v1", "status": "ok"|"error", "action": "...", "data": { ... }, "error": { "code": "...", "message": "..." }}`, plus top-level `uptime_seconds` and `streams` fields where applicable for legacy `HealthReport` compatibility.
+- **Implemented `ReadOnly` actions**:
+  - `status`, `health`, `streams`, `metrics`, `version`
+  - `inspect` (returns per-stream `SequenceState`s via `InspectReport`)
+  - `events` / `recent_events` / `diagnostics` (returns bounded `DiagnosticEventsReport`, `DEFAULT_EVENTS_LIMIT = 100`, `MAX_EVENTS_LIMIT = 1000`)
+  - Note: `inspect_config` is classified as `ReadOnly` in `OperationType` but is not dispatched in `process_management_request` (returns `invalid_action`); configuration inspection is performed via `rer inspect` and `rer validate --effective`.
+- **`BehaviorChanging` actions** (`role: "readonly"` is rejected with `permission_denied`):
+  - `set_log_level` and `trigger_test` are accepted by the wire protocol and return structured acknowledgment payloads, but in v0.1.1 they are protocol-level stubs that do not dynamically alter the configured operational mode or schedule background test runs (dynamic runtime mode switching is out of scope; see [`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md)).
+- **Forbidden actions**: Any action containing `exec`, `shell`, `sh`, `bash`, `cmd`, `run`, `eval`, or `system` is rejected with `forbidden`.
+- **Remote management security**: `Config::validate` requires `auth_token` and `tls` (`cert_file`, `key_file`) for untrusted/non-loopback remote endpoints, and `ManagementServer::start_from_config` starts the remote listener only when both are configured and the certificate/key files exist on disk. **v0.1.1 Transport Caveat**: `ManagementServer::start_remote_internal` currently binds a plain `TcpListener` and exchanges newline-delimited JSON with `auth_token` verification without performing an in-process TLS handshake; operators exposing remote management beyond loopback must terminate TLS externally (e.g., via a local reverse proxy or tunnel) until native TLS transport is implemented.
+- **Metrics endpoint**: Optional `MetricsServer` (`metrics.endpoint`, default `127.0.0.1:9100`, `metrics.path`, default `/metrics`, `500 ms` read/write timeouts) serves Prometheus/OpenMetrics text over HTTP (`GET`).
 
 ## 10. Production, debug, and test modes
 
-Support distinct diagnostic profiles.
+RER supports three statically configured diagnostic profiles (`OperationalMode` in `crates/rer/src/config.rs`, `crates/rer/src/diagnostics.rs`):
 
-Production mode:
+- **Production mode** (default): Quiet by default (no per-packet forwarding logs), maintains counters and a bounded recent-event ring buffer (`DiagnosticBuffer`), and records significant failures and health transitions without logging payload contents or secrets.
+- **Debug mode**: Emits structured per-packet lifecycle events (`received`, `accepted`, `routed_or_queued`, `send_attempted`, `send_succeeded`) with stream IDs, timestamps, endpoints, packet lengths, sequence info, drop/error reasons, and opt-in length-bounded hex/ASCII previews (`max_preview_bytes`).
+- **Test mode**: Collects bounded events (defaults: `DEFAULT_TEST_DURATION_SECONDS = 300`, `DEFAULT_TEST_MAX_EVENTS = 10_000`; upper bounds: `MAX_TEST_DURATION_SECONDS = 86_400` and `MAX_TEST_EVENTS = 1_000_000`) stamped with a correlation ID, reverting to the prior mode upon expiry or limit.
 
-- Quiet by default.
-- No per-packet log output by default.
-- Always report significant failures and health transitions.
-- Maintain counters and a bounded recent-event buffer.
-- Do not log payload contents or secrets by default.
-
-Debug mode:
-
-- Detailed per-packet receipt, classification, routing, and send events.
-- Include stream IDs, timestamps, endpoints, packet lengths, and configured sequence information.
-- Explain drops, rejection reasons, and destination errors.
-- Optional hex/ASCII previews subject to explicit configuration and access controls.
-
-Test mode:
-
-- Collect detailed events for a bounded test run.
-- Use correlation IDs across multiple relay instances.
-- Gather test-specific counters and results.
-- Return to the prior diagnostic level after a configured expiry, where applicable.
-
-Bound all buffers and rates. Report when diagnostic events are dropped due to limits. Avoid blocking the forwarding path while emitting diagnostics. Ensure logging cannot create an unbounded memory or disk-consumption risk.
+All buffers and rates are bounded, dropped diagnostic events are counted (`dropped_count`), and emission is non-blocking on the forwarding path. Operational mode is configured in YAML; dynamic runtime switching is out of scope ([`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md)).
 
 ## 11. Distributed test coordination
 
-Design a test controller capability that can coordinate and collect evidence from multiple RER instances.
+`TopologyHarness` and `TestController` (`crates/rer/src/sim/topology.rs`) coordinate multi-hop relay topologies with unique run IDs, per-hop observations, expected packet counts, SHA-256 payload verification, and identification of the first observed point of divergence (`DivergencePoint`), distinguishing failed, incomplete, and unknown outcomes without turning missing evidence into a pass.
 
-Each test run should have a unique ID. A run may include:
-
-- Source or traffic generator.
-- One or more RER instances.
-- A destination observer or test receiver.
-- A capture fixture and replay configuration.
-- Expected packet counts, identifiers, and payload hashes.
-- Timeouts and test completion conditions.
-
-Collect per-hop observations where available. Correlate input and output counts and identify the first observed point of divergence.
-
-Report incomplete evidence accurately. If a relay becomes unreachable, distinguish failed, incomplete, and unknown outcomes. Never convert missing evidence into a passing result.
-
-The system must support independent RER operation even if the controller is unavailable.
+Independent RER instances continue normal forwarding even when no controller or management client is connected.
 
 ## 12. Packet capture and replay
 
-Treat PCAP/PCAPNG import, replay, and verification as first-class product capabilities.
+Offline PCAP/PCAPNG parsing (`crates/rer/src/capture.rs`) and interface-level replay (`crates/rer/src/replay.rs`, `rer replay`) are implemented:
 
-Initial priority: interface-level replay.
-
-The replay subsystem should:
-
-- Load supported capture formats and identify link types.
-- Extract supported network packets and transport payloads.
-- Validate record lengths and reject unsupported or malformed input safely.
-- Allow stream and endpoint filtering, time-range selection, and other useful filters.
-- Replay at original relative timing, configurable speed, or maximum feasible rate.
-- Support pause, resume, repeat, and bounded replay sessions where practical.
-- Preserve relevant timestamps and metadata.
-- Report packets selected, attempted, injected, and errors.
-- Generate machine-readable reports.
-- Integrate with the test controller and downstream verification.
-
-Do not assume that every capture record is a UDP payload. Capture files may include Ethernet, loopback, Linux cooked capture, and other link types. Support a clearly documented initial subset and reject unsupported formats safely.
-
-A later optional network-level replay mode may inject reconstructed packets onto interfaces. Keep it separate from ordinary interface replay, document privilege requirements, and prevent accidental traffic injection into production networks.
-
-Use explicit destination selection and safety checks. Never replay a capture onto a real mission or production endpoint by default.
+- Parses PCAP and PCAPNG files (including Ethernet, loopback, and Linux cooked capture link types), validates record lengths, and rejects malformed or unsupported inputs safely.
+- Filters by stream, source/destination endpoints, time range, and packet limits; replays over UDP or TCP at original relative timing, speed multipliers, `--pps` throttling, or `--max-rate`.
+- Refuses non-test/production destinations by default unless `--allow-non-test-destinations` is explicitly passed, and emits machine-readable JSON reports.
+- **Remaining gap**: Live packet capture (`rer capture`) is currently a placeholder subcommand exiting with status `1` ([`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md)).
 
 ## 13. Network simulation and testing
 
-Simulation is a core development capability, not merely a final regression suite.
+Simulation and fault injection (`crates/rer/src/sim/`, `rer test`) are core implemented capabilities:
 
-Build a repeatable traffic generator and test harness that supports:
+- **Traffic generation & verification**: `TrafficGenerator` (deterministic PRNG seed, unique packet IDs, sequence numbers, configurable size, rate, burst, duration) and `TrafficReceiver` (expected counts, SHA-256 payload hashes, gaps, duplicates, reordering, rollover).
+- **Harnesses & scenarios**: `SimulationHarness`, `SimulatedChannel` (in-memory impairments), `TopologyHarness`, `FaultInjectionRunner` (8 scenarios: `loss`, `delay`, `jitter`, `reorder`, `disconnect`, `slow-reader`, `saturation`, `restart`), `BenchmarkRunner` (`rer test benchmark`, baselines in `docs/BENCHMARKS.md`), and `LongDurationRunner` (`rer test long-duration`).
+- **Unprivileged execution**: The standard simulation and integration suite runs unprivileged without kernel `tc netem` or elevated capabilities.
 
-- Unique packet IDs and sequence numbers.
-- Configurable payload sizes, rates, bursts, and duration.
-- Multiple logical interfaces and directional streams.
-- All four transport conversions.
-- Fan-out and multi-instance topologies.
-- Expected packet counts and payload hashes.
-- Deterministic seeds.
-- Machine-readable test results.
-- Throughput, latency distributions, jitter, packet loss, duplication, reordering, CPU, and memory measurements where feasible.
+### Sandbox and CI Testing Constraints
 
-Simulate:
+- **IPv4 loopback baseline (`127.0.0.1`)**: Restricted container sandboxes (such as gVisor) often lack IPv6 loopback (`::1`) or multicast kernel routing. Core simulation, fault-injection, and end-to-end binary tests bind to `127.0.0.1:0` ephemeral ports. IPv6 (`[::1]`, `[::1%lo]`) and multicast integration tests probe platform support at runtime and emit explicit `SKIPPED:` diagnostics when unavailable rather than failing or silently passing.
+- **Paced UDP rates**: On shared CI runners and gVisor sandboxes, unthrottled UDP bursts can overflow kernel `SO_RCVBUF` socket buffers and cause non-deterministic OS-level drops unrelated to RER's `BoundedQueue`. End-to-end `rer` binary conversion, fan-out, and multi-hop correlation tests pace UDP traffic (typically `<= 500 pps`, e.g., 3–5 ms intervals; `test_simulation_harness_duplicate_scenario` uses `5000 pps` with `burst: 10`), and `LongDurationRunner` tests use paced rates (e.g., `500 pps`).
+- **CI vs. sandbox roles**:
+  - **Sandbox**: Runs `cargo fmt`, `cargo check`, `cargo clippy`, and `cargo test --all-features --locked` (unit tests and IPv4 loopback simulation/fault-injection/binary/config/packaging/Helm-template checks) under `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`.
+  - **GitHub Actions CI (`.github/workflows/ci.yml`)**: Runs the authoritative gate on `ubuntu-latest` (`cargo fmt --all --check`, `cargo check --all-targets --all-features --locked`, `cargo clippy --all-targets --all-features --locked -- -D warnings`, `cargo nextest run --all-features --locked --profile ci`, `cargo test --doc --all-features --locked`, and `cargo deny --all-features check advisories bans licenses sources`), including IPv6 loopback tests; owner-managed release/deploy workflows cover multi-arch Docker builds, package smoke tests, and Kubernetes cluster checks.
 
-- Packet loss.
-- Duplication.
-- Delay and jitter.
-- Reordering.
-- Disconnections and reconnections.
-- Unavailable destinations.
-- Slow readers and writers.
-- Queue saturation and backpressure.
-- Restart and recovery.
-- Long-duration operation.
-- High stream counts and fan-out.
-- Partial failures across multiple relay hops.
+## 14. Passive protocol inspection scope
 
-Use a fast, unprivileged test harness for ordinary CI. Add Docker integration tests and optional Linux network emulation such as `tc netem` where appropriate. Tests requiring elevated privileges must not block the normal unprivileged test suite.
+RER implements **zero-dependency, in-tree, passive header/frame parsers and inspectors** (`crates/rer/src/{ax25,bpv7,ccsds,dnp3,ltp,mavlink,modbus,mqtt,quic,rtp,srt}.rs`) alongside 7 TCP framing modes (`crates/rer/src/framing.rs`). Payloads are forwarded byte-for-byte without modification, and malformed packets are counted/dropped or passed through according to stream configuration without panicking.
 
-Test evidence, not agent claims, determines whether a feature works. Add regression tests for reproduced bugs whenever feasible.
+Implemented passive inspection scope:
 
-Do not invent performance claims. Establish repeatable baselines and measure before claiming throughput, latency, CPU, or memory advantages.
-
-## 14. CCSDS, Bundle Protocol, and LTP
-
-Keep specialized protocol functionality modular.
-
-CCSDS:
-
-- Start with limited, explicitly documented parsing where appropriate.
-- Support relevant primary-header fields such as APID, sequence information, and packet length where applicable.
-- Validate header formats and lengths.
-- Do not claim full CCSDS compatibility without conformance testing.
-
-Bundle Protocol (BPv7):
-
-- Research the standard and available implementations before building an engine.
-- Plan an optional module for bundle inspection, endpoint identifiers, metadata, and diagnostic integration.
-- Investigate integration with established DTN implementations rather than automatically reimplementing the full protocol.
-- Do not treat BP as merely another UDP/TCP conversion.
-
-Licklider Transmission Protocol (LTP):
-
-- Treat as a specialized, stateful protocol with session management, timers, reports, retransmission, and recovery requirements.
-- Research integration options and develop a design proposal before implementation.
-- Do not treat LTP as a generic TCP replacement.
-- Do not promise full BP/LTP support until the implementation has appropriate tests and conformance evidence.
-
-BP/LTP are later priorities, after core forwarding, simulation, and diagnostics are reliable.
+- **CCSDS** (`ccsds.rs`): Primary header parsing (APID, sequence count/flags, packet length validation) and per-APID sequence tracking.
+- **BPv7** (`bpv7.rs`): Primary block CBOR header inspection (version 7, flags, endpoint IDs, creation timestamp, lifetime, CRC-16 X.25 / CRC-32C validation). RER is **not** a DTN bundle agent or store-and-forward router.
+- **LTP** (`ltp.rs`): Segment header inspection (version 0, segment type, session ID, SDNV decoding, extension TLVs, reception claims). RER does **not** implement a stateful LTP session, timer, or retransmission engine.
+- **SRT** (`srt.rs`): Data and control packet header inspection (handshake types, sequence/timestamp/socket IDs); no SRT ARQ, congestion control, or encryption.
+- **AX.25 / KISS** (`ax25.rs`, `framing.rs`): KISS framing and AX.25 address/control/PID header parsing; no connected-mode AX.25 state machine.
+- **MAVLink** (`mavlink.rs`): v1/v2 header parsing, signature presence check, CRC/length validation, per-source sequence tracking; no command/parameter state machine.
+- **Modbus** (`modbus.rs`): MBAP header + PDU function code/exception inspection and `modbus_tcp` framing; no master/slave register engine.
+- **DNP3** (`dnp3.rs`): Link-layer FT3 header, CRC-16 validation, transport header, user data blocks, and TCP framing; no outstation/master stack.
+- **MQTT** (`mqtt.rs`): Fixed header packet type, flags, variable-byte remaining-length decoding, and TCP framing; no broker or session state machine.
+- **RTP** (`rtp.rs`): Fixed header (version 2, payload type, marker, sequence number, SSRC, CSRC, extensions) and per-SSRC sequence tracking; no RTCP, RTSP, or media decoding.
+- **QUIC** (`quic.rs`): Long/short header form, version, packet type, varint decoding, and DCID/SCID extraction; no TLS 1.3 handshake or payload decryption.
 
 ## 15. Observability and integrations
 
@@ -525,7 +404,7 @@ Releases must be tag-driven, validated, and gated. Do not publish a release auto
 
 ## 20. Implementation sequence
 
-Implement in small, testable milestones:
+The initial v0.1.1 implementation sequence (`RER-F-001` through `RER-F-080`) is complete (see [`docs/archive/v0.1/ROADMAP.md`](archive/v0.1/ROADMAP.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md)):
 
 1. Repository bootstrap, project policy, architecture, CI, and license confirmation.
 2. Configuration model and validation.
@@ -542,14 +421,13 @@ Implement in small, testable milestones:
 13. Complete Docker image and Docker Compose deployment.
 14. Helm chart and Kubernetes deployment tests.
 15. Complete `.deb`, `.rpm`, and standalone binary packaging.
-16. CCSDS parsing module where justified.
+16. CCSDS parsing module and passive protocol inspectors (`bpv7`, `ltp`, `srt`, `ax25`, `mavlink`, `modbus`, `dnp3`, `mqtt`, `rtp`, `quic`).
 17. Long-duration, adversarial, fault-injection, and performance testing.
 18. Legacy OS compatibility experiments and documented results.
-19. BPv7 research and integration proposal.
-20. LTP research and integration proposal.
-21. Release hardening, security review, documentation, and reproducible release process.
+19. BPv7 and LTP research proposals and passive inspection modules.
+20. Release hardening, security review, documentation, and tag-driven draft release process.
 
-The simulation harness should improve continuously throughout development rather than being postponed until milestone 17.
+Ongoing post-v0.1.1 verification, code review, and documentation tasks (`RER-F-101` through `RER-F-118`) are tracked in [`ROADMAP.md`](../ROADMAP.md).
 
 ## 21. Definition of done
 
@@ -569,22 +447,12 @@ A task is complete only when:
 
 For a performance change, include measured before/after results where feasible. For a protocol feature, document its exact supported subset. For an installation artifact, test a clean installation and a basic operational smoke test.
 
-## 22. How to begin this session
+## 22. Verification and reporting discipline
 
-First inspect the current repository, branch, CI status, existing files, and available environment.
+All development and documentation updates must adhere to strict factual reporting:
 
-Then:
+- Never claim a command ran when it did not, or report a test as passed without its actual result.
+- Never silently omit failures or environment skips (`SKIPPED:` diagnostics).
+- Keep documentation synchronized with the actual codebase (`crates/rer/src/`), `Cargo.toml`, and `.github/workflows/ci.yml`.
+- Respect protected owner-controlled paths (`.github/`, `LICENSE`, `NOTICE`, `deny.toml`, `rust-toolchain.toml`, `FEATURES.yaml`, `ROADMAP.md`) as defined in [`AGENTS.md`](../AGENTS.md).
 
-1. Summarize what already exists and identify missing pieces.
-2. Create or update the durable project specification files.
-3. Ask the owner to confirm Apache-2.0 before finalizing the license.
-4. Propose a concise milestone plan with acceptance criteria and dependencies.
-5. Identify the first small implementation task.
-6. Implement only that task.
-7. Run the available tests and report the exact results.
-8. Commit or prepare a patch/PR only through a supported, authorized mechanism.
-9. Update project state and identify the next task.
-
-Do not pretend commands ran when they did not. Do not claim a test passed without its actual result. Do not silently omit failures.
-
-Keep the project practical, modular, well-documented, and free to develop. Favor working, testable increments over ambitious but unverified implementations.
