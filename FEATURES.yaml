@@ -12,6 +12,7 @@ items:
     order: 101
     phase: Testing
     title: End-to-end CLI and daemon lifecycle testing in the agent environment
+    status: COMPLETE
     type: test
     priority: P1
     risk: medium
@@ -29,6 +30,7 @@ items:
     order: 102
     phase: Testing
     title: Packaging build and non-root artifact verification in the agent environment
+    status: COMPLETE
     type: test
     priority: P1
     risk: medium
@@ -46,6 +48,7 @@ items:
     order: 103
     phase: Testing
     title: Container, Docker Compose, and Helm deployment manifest verification
+    status: COMPLETE
     type: test
     priority: P2
     risk: medium
@@ -62,6 +65,7 @@ items:
     order: 104
     phase: Testing
     title: End-to-end UDP/TCP relay conversion, fan-out, and multi-hop chain tests
+    status: COMPLETE
     type: test
     priority: P1
     risk: medium
@@ -79,6 +83,7 @@ items:
     order: 105
     phase: Testing
     title: End-to-end protocol inspection and framing test matrix in the agent environment
+    status: COMPLETE
     type: test
     priority: P1
     risk: medium
@@ -95,6 +100,7 @@ items:
     order: 106
     phase: Testing
     title: Fault-injection, backpressure, and long-duration stability verification
+    status: COMPLETE
     type: test
     priority: P2
     risk: medium
@@ -111,6 +117,7 @@ items:
     order: 107
     phase: Code review
     title: Code review of core relay engine, framing, signals, and health modules
+    status: COMPLETE
     type: research
     priority: P2
     risk: low
@@ -127,6 +134,7 @@ items:
     order: 108
     phase: Code review
     title: Code review of configuration, CLI, management API, and secrets handling
+    status: COMPLETE
     type: research
     priority: P2
     risk: low
@@ -143,6 +151,7 @@ items:
     order: 109
     phase: Code review
     title: Code review of diagnostics, capture, replay, and simulation harness
+    status: COMPLETE
     type: research
     priority: P2
     risk: low
@@ -159,6 +168,7 @@ items:
     order: 110
     phase: Code review
     title: Code review of space and DTN protocol modules (CCSDS, BPv7, LTP)
+    status: COMPLETE
     type: research
     priority: P2
     risk: low
@@ -175,6 +185,7 @@ items:
     order: 111
     phase: Code review
     title: Code review of telemetry and industrial protocol modules (MAVLink, Modbus, DNP3, MQTT)
+    status: COMPLETE
     type: research
     priority: P2
     risk: low
@@ -191,6 +202,7 @@ items:
     order: 112
     phase: Code review
     title: Code review of media, radio, and encrypted UDP protocol modules (SRT, RTP, AX.25, QUIC)
+    status: COMPLETE
     type: research
     priority: P2
     risk: low
@@ -207,6 +219,7 @@ items:
     order: 113
     phase: Code review
     title: Code review of packaging, deployment, and legacy compatibility
+    status: COMPLETE
     type: research
     priority: P2
     risk: low
@@ -223,6 +236,7 @@ items:
     order: 114
     phase: Security review
     title: Security review and dependency audit of the relay and deployment artifacts
+    status: COMPLETE
     type: research
     priority: P1
     risk: medium
@@ -240,6 +254,7 @@ items:
     order: 115
     phase: Documentation
     title: Audit and update top-level project docs (README, ARCHITECTURE, PLATFORM_SUPPORT, KNOWN_ISSUES)
+    status: COMPLETE
     type: docs
     priority: P2
     risk: low
@@ -255,6 +270,7 @@ items:
     order: 116
     phase: Documentation
     title: Expand USAGE.md and CONFIGURATION.md with complete CLI and protocol reference
+    status: COMPLETE
     type: docs
     priority: P2
     risk: low
@@ -270,6 +286,7 @@ items:
     order: 117
     phase: Documentation
     title: Update INSTALL, SECURITY.md, and deploy guides for v0.1.1 operations
+    status: COMPLETE
     type: docs
     priority: P2
     risk: low
@@ -285,6 +302,7 @@ items:
     order: 118
     phase: Documentation
     title: Reconcile SPEC.md and DECISIONS.md with implemented v0.1.1 architecture and testing
+    status: COMPLETE
     type: docs
     priority: P2
     risk: low
@@ -295,6 +313,280 @@ items:
       - docs/SPEC.md and DECISIONS.md document the implemented v0.1.1 architecture, management API wire protocol, and passive protocol inspection scope without claiming unimplemented behavior.
       - Simulation, fault-injection, and sandbox testing constraints (IPv4 loopback, paced rates, CI vs sandbox roles) are documented accurately.
       - Running cargo test --all-features --locked passes after edits.
+
+  - id: RER-F-119
+    order: 119
+    phase: Core hardening
+    title: Bound TCP Listen client threads, remove blocking peek, and fix receiver health and query bounds
+    type: bug
+    priority: P1
+    risk: medium
+    autonomy: needs-impl-approval
+    spec_refs: ["§5", "§6", "§17"]
+    test_profile: standard
+    acceptance:
+      - StreamRunner::start_with_buffer in crates/rer/src/relay.rs prunes finished client_threads handles and enforces a bounded max_tcp_clients limit in ConnectionMode::Listen.
+      - TcpDestinationConnection::send removes the blocking 50 ms peek() stall on unidirectional TCP writes, and unchecked Option::unwrap() calls in TcpDestinationConnection::send and process_rtp_ingress are replaced with explicit error handling.
+      - StreamRunner::stop wakes the forwarder condvar via notify_all(), and RelayHealthHandle reflects early receiver-thread exit or failure as unhealthy.
+      - health::query_health propagates writeln!/flush I/O errors and bounds read_line via BufRead::take, with unit tests added in crates/rer/src/health.rs.
+    notes: "Implements smallest first step and high-severity concurrency/liveness fixes from docs/proposals/RER-F-107.md."
+
+  - id: RER-F-120
+    order: 120
+    phase: Core hardening
+    title: Deduplicate framing/UDP send paths, harden mutex/signal handling, and expand core unit and backpressure tests
+    type: refactor
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    depends_on: ["RER-F-119"]
+    spec_refs: ["§5", "§6", "§13", "§17"]
+    test_profile: standard
+    acceptance:
+      - TcpDestinationConnection::send delegates to framing::write_frame_with_mode, forward_udp_datagram is reused by the UDP forwarder loop, and framing::encode_frame checks payload length against u32::MAX without silent truncation.
+      - Mutex::lock().unwrap() / Condvar wait poison propagation in crates/rer/src/relay.rs is replaced with explicit recovery or stream-unhealthy handling, and BoundedQueue validates max_queue_size / byte bounds safely without capacity panics.
+      - crates/rer/src/signals.rs aligns atomic orderings, uses sigaction where appropriate on Unix, and adds unit tests covering shutdown flags and signal registration.
+      - Unit and integration tests cover framing::read_exact_interruptible / DNP3 sync bounds, BoundedQueue size=0 fallback, and live TCP backpressure for DropPolicy::Reject and DropPolicy::DropNewest.
+    notes: "Implements follow-up core cleanup, signal hardening, and test coverage items from docs/proposals/RER-F-107.md."
+
+  - id: RER-F-121
+    order: 121
+    phase: Security hardening
+    title: Integrate rustls for remote management TLS, constant-time auth token check, and SecretString zeroization
+    type: security
+    priority: P0
+    risk: high
+    autonomy: needs-impl-approval
+    spec_refs: ["§9", "§17"]
+    test_profile: standard
+    acceptance:
+      - ManagementServer::start_remote_internal and remote client helpers in crates/rer/src/management.rs perform an actual TLS handshake using rustls with configured cert_file/key_file rather than plaintext TCP, and loopback remote endpoints obey consistent validation and startup behavior.
+      - ManagementRequest::auth_token uses SecretString instead of plain String, token comparison in process_management_request is constant-time (subtle or equivalent), and SecretString in crates/rer/src/secret.rs zeroizes memory on drop (zeroize or equivalent).
+      - SECURITY.md and KNOWN_ISSUES.md are updated to reflect real remote management TLS termination, and cargo deny --all-features check advisories bans licenses sources passes against deny.toml.
+      - Integration tests in crates/rer/tests/management_tests.rs verify TLS handshake enforcement, rejection of plaintext remote connections, and valid/invalid token authentication over TLS.
+    notes: "Owner approved rustls integration. Implements Critical/High TLS & secret hardening findings from docs/proposals/RER-F-108.md and docs/proposals/RER-F-114.md."
+
+  - id: RER-F-122
+    order: 122
+    phase: Security hardening
+    title: Bound management and metrics line readers, enforce UDS 0600 permissions, fix role authz, and add RER_AUTH_TOKEN
+    type: security
+    priority: P1
+    risk: medium
+    autonomy: needs-impl-approval
+    spec_refs: ["§7", "§9", "§17"]
+    test_profile: standard
+    acceptance:
+      - ManagementServer and MetricsServer listeners and client helpers in crates/rer/src/management.rs cap BufReader::read_line with Read::take(MAX_MGMT_LINE_BYTES) and handle accepted connections without blocking the data plane.
+      - Local Unix-domain management sockets set restrictive permissions (0o600) on creation and escape stream_id values in generate_prometheus_text.
+      - process_management_request replaces client-asserted role bypasses and substring is_forbidden_action filtering with explicit server-side allowlists, implements or removes unimplemented inspect_config, and validates/applies mutating actions truthfully.
+      - CLI management subcommands in crates/rer/src/cli.rs support RER_AUTH_TOKEN / --auth-token-file so secrets do not need to be passed on argv, and unit/integration tests verify oversized-line rejection, UDS permissions, and authz rules.
+    notes: "Implements management-plane isolation, authz, UDS permissions, and CLI secret exposure fixes from docs/proposals/RER-F-108.md and docs/proposals/RER-F-114.md."
+
+  - id: RER-F-123
+    order: 123
+    phase: Security hardening
+    title: Replace serde_yaml package alias with direct yaml_serde imports, fix Config::validate gaps, bound YAML size, and unify CLI errors
+    status: BACKLOG
+    type: security
+    priority: P1
+    risk: medium
+    autonomy: needs-impl-approval
+    spec_refs: ["§7", "§17", "§19"]
+    test_profile: standard
+    acceptance:
+      - Cargo.toml, crates/rer/Cargo.toml, crates/rer/src/config.rs, and tests replace the serde_yaml package alias (currently aliased to yaml_serde 0.10.7) with direct yaml_serde dependency and imports, and cargo deny --all-features check advisories passes cleanly.
+      - Config loading in crates/rer/src/config.rs enforces a maximum YAML file size before parsing, fixes the dead global_stream_ids duplicate check, validates MetricsConfig endpoint/path, enforces upper bounds on BufferConfig and preview/frame sizes, and validates test_mode/framing/multicast invariants.
+      - CLI subcommands in crates/rer/src/cli.rs honor --socket before env defaults consistently, return non-zero exit codes on unhealthy metrics/streams checks, emit consistent JSON errors when --json is set, and remove panicking serialization unwrap() calls.
+      - Running cargo test --all-features --locked passes after updates.
+    notes: "Owner confirmed yaml_serde. Workspace Cargo.toml already aliases serde_yaml -> yaml_serde 0.10.7; switch to direct yaml_serde imports and implement config/CLI findings from docs/proposals/RER-F-108.md and docs/proposals/RER-F-114.md."
+
+  - id: RER-F-124
+    order: 124
+    phase: Diagnostics & sim
+    title: Fix PCAPNG SHB slice panic, TCP data_offset and UDP length validation, and is_test_endpoint .sock bypass
+    type: bug
+    priority: P1
+    risk: medium
+    autonomy: needs-impl-approval
+    spec_refs: ["§8", "§12", "§17"]
+    test_profile: standard
+    acceptance:
+      - parse_pcapng in crates/rer/src/capture.rs enforces body.len() >= 16 on Section Header Blocks (returning CaptureError::MalformedBlock on short SHBs), bounds interfaces.len(), and surfaces MAX_PACKETS truncation or truncated IDB options explicitly rather than silently breaking.
+      - decode_packet in crates/rer/src/capture.rs validates TCP data_offset >= 20 and UDP length >= 8 for IPv4/IPv6, returning CaptureError::MalformedPacket on invalid lengths instead of leaking header bytes.
+      - is_test_endpoint in crates/rer/src/replay.rs removes the substring ep.contains(".sock") hostname bypass and validates resolved addresses against test/loopback ranges before replay.
+      - Unit tests in capture.rs and replay.rs cover short SHBs, TCP data_offset=0, malformed UDP length, and hostname .sock bypass rejection.
+    notes: "Implements High-severity capture parser and replay safety fixes from docs/proposals/RER-F-109.md."
+
+  - id: RER-F-125
+    order: 125
+    phase: Diagnostics & sim
+    title: Bound simulation memory, eliminate TOCTOU port races, and align DiagnosticBuffer and FaultType scenarios
+    type: test
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    depends_on: ["RER-F-124"]
+    spec_refs: ["§8", "§10", "§13", "§17"]
+    test_profile: full
+    acceptance:
+      - SimulatedChannel in crates/rer/src/sim/channel.rs enforces a bounded max_outage_buffer, and TrafficGenerator/TrafficReceiver compute expected/observed SHA-256 digests incrementally with bounded sequence lists instead of retaining all packet payloads in memory.
+      - sim/fault.rs, sim/harness.rs, and sim/topology.rs eliminate ephemeral bind-drop-rebind TOCTOU port races and wire LongDurationConfig::seed into deterministic payload generation.
+      - DiagnosticBuffer::emit in crates/rer/src/diagnostics.rs enforces OperationalMode::Production packet-event suppression (while preserving health/failure reporting), avoids poisoning silent masks, and adds missing SPEC §8/§13 diagnostic metadata and FaultType scenarios (Duplicate, SlowWriter, UnavailableDestination).
+      - Running cargo test --test diagnostics_tests --test capture_replay_tests --test traffic_generator_tests --locked passes.
+    notes: "Implements bounded simulation, determinism, and SPEC §8/§10/§13 alignment from docs/proposals/RER-F-109.md."
+
+  - id: RER-F-126
+    order: 126
+    phase: Protocol hardening
+    title: Fix LTP integer overflow and truncation, and BPv7 CBOR map overflow and indefinite-length CRC handling
+    type: bug
+    priority: P1
+    risk: medium
+    autonomy: needs-impl-approval
+    spec_refs: ["§8", "§14", "§17"]
+    test_profile: standard
+    acceptance:
+      - parse_segment_internal in crates/rer/src/ltp.rs replaces unchecked u64 as usize casts and cursor + len additions with usize::try_from and checked_add, returning LtpParseError::Truncated or Malformed on overflow, and caps extension pre-allocations against remaining slice length.
+      - CborCursor::skip_item in crates/rer/src/bpv7.rs replaces cnt_usize * 2 with checked_mul(2) returning Bpv7ParseError::MalformedCbor on overflow.
+      - parse_primary_block and verify_primary_block_crc in crates/rer/src/bpv7.rs handle indefinite-length primary block arrays accurately (including the closing 0xFF break byte or rejecting non-definite inner blocks per RFC 9171 §4.1 with matching tests).
+      - Unit tests in ltp.rs and bpv7.rs cover u64::MAX SDNV length overflow, CBOR map count overflow, recursion depth > 32, and indefinite-length CRC verification.
+    notes: "Implements High-severity overflow and CRC fixes from docs/proposals/RER-F-110.md and LTP extension cap from docs/proposals/RER-F-114.md."
+
+  - id: RER-F-127
+    order: 127
+    phase: Protocol hardening
+    title: Fix CCSDS out-of-order tracker pollution, bound APID and LTP claim allocations, and expand space/DTN edge tests
+    type: refactor
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    depends_on: ["RER-F-126"]
+    spec_refs: ["§8", "§14"]
+    test_profile: standard
+    acceptance:
+      - ApidSequenceTracker::record_sequence in crates/rer/src/ccsds.rs records seen sequences only after window classification so OutOfOrder packets do not misclassify subsequent packets as Duplicate, and handles gaps >= 8192 cleanly.
+      - CcsdsSequenceTracker enforces a bounded max_tracked_apids cap and LTP Report Segment parsing bounds claim_cnt against remaining input / max claims.
+      - bpv7.rs and ltp.rs address canonical CBOR/SDNV/EID round-trip edge cases and parse_segment_header truncated-trailer handling.
+      - Unit tests cover CCSDS boundary lengths/wraparound (8191/8192/8193), LTP Report/Cancel segments, and malformed BPv7 fragments.
+    notes: "Implements Medium/Low findings and edge-case test expansion from docs/proposals/RER-F-110.md."
+
+  - id: RER-F-128
+    order: 128
+    phase: Protocol hardening
+    title: Fix Modbus truncated-MBAP misclassification, replace panicking DNP3 assert, and add industrial/telemetry edge tests
+    type: bug
+    priority: P1
+    risk: medium
+    autonomy: needs-impl-approval
+    spec_refs: ["§5", "§8", "§14", "§17"]
+    test_profile: standard
+    acceptance:
+      - parse_modbus_frame in crates/rer/src/modbus.rs strictly requires MBAP_HEADER_LEN (7 octets) and returns Err(ModbusParseError::TruncatedHeader) on 2..6-byte buffers regardless of high bit, keeping bare PDU parsing on an explicit parse_modbus_pdu API; encode_modbus_frame validates pdu_data.len() <= 252.
+      - crates/rer/src/dnp3.rs provides fallible encoding without panicking assert! when user_data.len() > 250, makes parse_user_data_block reject oversized blocks or CRC mismatches, and validates the 10-octet FT3 header CRC inside framing::read_dnp3_frame.
+      - mavlink.rs documents/distinguishes header-syntax validity from unverified CRC-16/MCRF4XX, and mqtt.rs addresses non-minimal varint and DUP/QoS=0 flag validation consistency.
+      - Unit tests cover all truncated, oversized, and invalid-header edge cases across mavlink.rs, modbus.rs, dnp3.rs, and mqtt.rs.
+    notes: "Implements High/Medium/Low telemetry & industrial protocol fixes and edge tests from docs/proposals/RER-F-111.md."
+
+  - id: RER-F-129
+    order: 129
+    phase: Protocol hardening
+    title: Fix QUIC Initial Token Length truncation, SRT handshake ambiguity and constants, and add media/radio edge tests
+    type: bug
+    priority: P1
+    risk: medium
+    autonomy: needs-impl-approval
+    spec_refs: ["§8", "§14", "§17"]
+    test_profile: standard
+    acceptance:
+      - parse_long_header in crates/rer/src/quic.rs requires the Token Length varint on QuicPacketType::Initial (returning TruncatedHeader/TruncatedVarint when absent) and bounds VersionNegotiation supported_versions count.
+      - parse_handshake in crates/rer/src/srt.rs rejects 48..63-byte 0x80-prefixed control packets and truncated extensions with SrtParseError::Truncated instead of falling through or breaking silently, and corrects SRT_CMD_HSREQ/HSRSP/KMREQ/KMRSP/SID constants per draft-sharabayko-srt-01.
+      - Unit tests in srt.rs, rtp.rs, ax25.rs, and quic.rs cover malformed headers, short-header CID limits, truncated Initial packets, and SRT handshake extension errors.
+    notes: "Implements smallest first step and High/Medium parser fixes from docs/proposals/RER-F-112.md."
+
+  - id: RER-F-130
+    order: 130
+    phase: Protocol hardening
+    title: Align QUIC Short Header filtering and CID preview redaction, bound RTP allocations, and add AX.25 mod-128 support
+    type: feature
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    depends_on: ["RER-F-129"]
+    spec_refs: ["§8", "§14", "§17"]
+    test_profile: standard
+    acceptance:
+      - QuicConfig validation and process_quic_ingress in crates/rer/src/config.rs and crates/rer/src/relay.rs explicitly handle Short Header (1-RTT) packets under filter_connection_ids and filter_versions without silently dropping valid 1-RTT traffic, and suppress or mask CID bytes in hex_preview/ascii_preview when redact_connection_ids is true.
+      - parse_rtp_header in crates/rer/src/rtp.rs caps RtpHeaderExtension length, avoids duplicate extension buffer cloning, bounds SSRC tracker table size, and validates padding/alignment/CSRC bounds on encode and evaluate_payload.
+      - crates/rer/src/ax25.rs handles modulo-128 2-octet control fields and distinguishes C-bit vs H-bit on address subfields, with optional redaction helpers for SRT/RTP/AX.25 metadata.
+      - Integration tests cover QUIC short-header filtering, preview redaction with redact_connection_ids=true, and RTP/AX.25 bounds.
+    notes: "Implements filtering, redaction, and allocation/encoding follow-up items from docs/proposals/RER-F-112.md and docs/proposals/RER-F-114.md."
+
+  - id: RER-F-131
+    order: 131
+    phase: Packaging & deploy
+    title: Fix deb/rpm upgrade-safety regressions and Dockerfile linux/arm64 cross-compilation
+    type: packaging
+    priority: P1
+    risk: medium
+    autonomy: needs-impl-approval
+    spec_refs: ["§16", "§17"]
+    test_profile: standard
+    acceptance:
+      - packaging/deb/prerm stops rer.service only on remove/deconfigure (or restarts if previously active in postinst), packaging/deb/postinst only applies initial chmod 0644 /etc/rer/rer.yaml on fresh install ($2 empty) and fails on user/group creation errors, and packaging/rpm/rer.spec sets %dir %attr(0750, rer, rer) /var/lib/rer.
+      - deploy/docker/Dockerfile (and synced root Dockerfile) inspects TARGETARCH to cross-compile aarch64-unknown-linux-gnu binaries for linux/arm64 and pre-creates /etc/rer and /var/lib/rer owned by 65532:65532.
+      - Running cargo test --test packaging_tests --test docker_compose_tests --locked and ./scripts/sync-version.sh --check passes.
+    notes: "Implements F-01, F-05, and F-06 from docs/proposals/RER-F-113.md."
+
+  - id: RER-F-132
+    order: 132
+    phase: Packaging & deploy
+    title: Make packaging/package.sh builds reproducible with SOURCE_DATE_EPOCH and add non-root smoke-test mode
+    type: packaging
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    depends_on: ["RER-F-131"]
+    spec_refs: ["§16", "§17"]
+    test_profile: standard
+    acceptance:
+      - packaging/package.sh normalizes --arch arm64 to aarch64 before build_binary_if_needed, uses portable grep/shasum fallbacks, stages clean OUT_DIR builds with SOURCE_DATE_EPOCH, deterministic tar/dpkg-deb/rpmbuild metadata, CARGO_INCREMENTAL=0, and --remap-path-prefix, and computes SHA256SUMS after metadata.json without || true.
+      - packaging/smoke-test.sh registers a failure cleanup trap for rootful runs and implements a --non-root mode (auto-selected when id -u != 0) inspecting extracted .deb/.rpm payloads, permissions, conffiles, systemd unit, and maintainer script syntax in a temp dir.
+      - Running cargo test --test packaging_tests --locked passes in non-root agent environments.
+    notes: "Implements F-02, F-03, and F-04 from docs/proposals/RER-F-113.md."
+
+  - id: RER-F-133
+    order: 133
+    phase: Packaging & deploy
+    title: Fix Helm RollingUpdate RWO PVC deadlock and ServiceMonitor port, harden Compose/SBOM scripts, and fix legacy-compat tests
+    type: packaging
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    spec_refs: ["§4", "§16", "§17"]
+    test_profile: standard
+    acceptance:
+      - deploy/helm/rer/templates/deployment.yaml sets strategy.type to Recreate when persistence.enabled is true, and service.yaml/deployment.yaml expose the named metrics port when metrics.enabled is true so ServiceMonitor resolves.
+      - deploy/compose/smoke-test.sh fails explicitly on healthcheck timeout or missing rer binary, and deploy/docker/generate-sbom-and-scan.sh defaults Trivy exit-code to non-zero (overridable via TRIVY_EXIT_CODE).
+      - packaging/legacy-compat-test.sh fixes the GLIBC_2.29 Debian 10 regex, separates install errors from runtime execution errors, uses portable sort/bash indexing, and adds --static-only invoked by crates/rer/tests/legacy_compat_tests.rs without hardcoded glibc 2.32/2.34 assumptions.
+      - Running cargo test --test helm_tests --test docker_compose_tests --test legacy_compat_tests --locked passes.
+    notes: "Implements F-07 through F-11 from docs/proposals/RER-F-113.md."
+
+  - id: RER-F-134
+    order: 134
+    phase: Packaging & deploy
+    title: Verify pullable GHCR container image metadata, non-root binary execution, and Compose smoke tests
+    type: test
+    priority: P2
+    risk: low
+    autonomy: needs-impl-approval
+    spec_refs: ["§16", "§17"]
+    test_profile: standard
+    acceptance:
+      - A test or verification script pulls the published ghcr.io/emeraldsongold/rer:0.1.1 OCI image manifest, config, and layers over HTTPS (or via docker pull when Docker daemon is available) and verifies non-root User 65532:65532, OCI version label matching Cargo.toml, exec HEALTHCHECK, and absence of /bin/sh.
+      - Extracted or containerized /usr/local/bin/rer from the pulled GHCR image passes rer version, rer validate deploy/compose/config/single.yaml, and an IPv4 loopback UDP forwarding smoke test (and ./deploy/compose/smoke-test.sh passes when Docker daemon is present).
+      - Running cargo test --test docker_compose_tests --locked passes.
+    notes: "Verifies the GitHub-built pullable GHCR Docker image inside the Antigravity agent sandbox (OCI pull over HTTPS) and Docker-capable CI runners."
 
   - id: RER-T-001
     kind: track
