@@ -1429,6 +1429,9 @@ impl Drop for ManagementServer {
 // TLS helpers (rustls + ring)
 // ============================================================================
 
+// rustls >= 0.23.48 deprecated ring::default_provider() ("no support for post-quantum algorithms")
+// while also deprecating ServerConfig/ClientConfig::builder(). Using ring keeps builds free of
+// cmake/aws-lc dependencies and preserves MSRV 1.80 compatibility.
 #[allow(deprecated)]
 fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
