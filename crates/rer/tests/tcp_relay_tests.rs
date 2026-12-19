@@ -656,6 +656,104 @@ instances:
     relay.stop();
 }
 
+fn run_slow_tcp_backpressure_policy_test(stream_id: &str, policy_yaml: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind dest listener");
+    let dest_port = listener.local_addr().unwrap().port();
+    let listen_port = pick_unused_port();
+
+    let yaml = format!(
+        r#"
+version: "1"
+instances:
+  - id: "relay-{stream_id}"
+    streams:
+      - id: "{stream_id}"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{listen_port}"
+        destination:
+          transport: "tcp"
+          address: "127.0.0.1:{dest_port}"
+        buffer:
+          max_queue_size: 5
+          drop_policy: "{policy_yaml}"
+"#
+    );
+
+    let config = Config::from_yaml_str(&yaml).expect("valid config");
+    let relay = Relay::start(&config).expect("start relay");
+
+    let (mut slow_stream, _) = listener.accept().expect("accept connection");
+    slow_stream
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+
+    let stop_slow_reader = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_slow_reader);
+
+    let reader_handle = thread::spawn(move || {
+        let shutdown = AtomicBool::new(false);
+        let _ = read_frame(&mut slow_stream, 65535, &shutdown);
+        while !stop_flag.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+    let payload = vec![0x55; 40000];
+    let dest = format!("127.0.0.1:{listen_port}");
+    for i in 0..400 {
+        let _ = sender.send_to(&payload, &dest);
+        if i % 10 == 9 {
+            if let Some(s) = relay.stream_stats(stream_id) {
+                if s.dropped_packets > 0 && s.backpressure_events > 0 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if let Some(s) = relay.stream_stats(stream_id) {
+            if s.dropped_packets > 0 && s.backpressure_events > 0 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let stats = relay.stream_stats(stream_id).expect("stats");
+    assert!(
+        stats.dropped_packets > 0,
+        "Slow reader backpressure for {policy_yaml} must drop packets within bounds"
+    );
+    assert!(
+        stats.drops_queue_full > 0,
+        "Overload drops for {policy_yaml} must be tracked under drops_queue_full"
+    );
+    assert!(
+        stats.backpressure_events > 0,
+        "Backpressure events for {policy_yaml} must be counted (was: {})",
+        stats.backpressure_events
+    );
+
+    stop_slow_reader.store(true, Ordering::Relaxed);
+    let _ = reader_handle.join();
+    relay.stop();
+}
+
+#[test]
+fn test_slow_tcp_reader_backpressure_reject_policy() {
+    run_slow_tcp_backpressure_policy_test("s-backpressure-reject", "reject");
+}
+
+#[test]
+fn test_slow_tcp_reader_backpressure_drop_newest_policy() {
+    run_slow_tcp_backpressure_policy_test("s-backpressure-drop-newest", "drop_newest");
+}
+
 #[test]
 fn test_length_prefixed_framing_1_byte_fragmented_reads() {
     let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
