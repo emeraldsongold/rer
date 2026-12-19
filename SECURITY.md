@@ -70,16 +70,16 @@ RER provides a versioned JSON management API (`v1`, `crates/rer/src/management.r
 - **Local Unix Domain Socket (Default)**:
   - Configuring `management.endpoint` as a local socket path (e.g., `/run/rer/mgmt.sock`) restricts access via host filesystem permissions. `management.auth_token` is optional for local sockets and, when configured, is enforced on every request.
 - **Remote Network Endpoints**:
-  - Non-loopback TCP endpoints are treated as untrusted remote endpoints (`is_untrusted_remote_endpoint`).
-  - Configuration validation **requires** both a non-empty `management.auth_token` and `management.tls` (`cert_file` and `key_file`).
-  - At startup, `ManagementServer` verifies that `tls.cert_file` and `tls.key_file` exist on disk and rejects any request missing a matching `auth_token` with an `"unauthorized"` error.
-  - **TLS Termination Expectation**: In `v0.1.1`, `ManagementServer` validates the presence of `tls.cert_file` and `tls.key_file` and enforces `auth_token` on every request, but does not perform an in-process TLS handshake on the TCP socket itself. When exposing remote management across untrusted networks, operators must terminate TLS/mTLS at an external reverse proxy, sidecar, or encrypted tunnel (or restrict management to a local Unix domain socket / loopback address).
+  - All remote TCP endpoints (including loopback TCP endpoints such as `127.0.0.1:<port>` and `[::1]:<port>`) require both a non-empty `management.auth_token` and `management.tls` (`cert_file` and `key_file`) in both configuration validation (`rer validate`) and server startup (`ManagementServer::start_from_config`).
+  - At startup, `ManagementServer::start_remote_internal` loads and parses the PEM certificate chain and private key into a `rustls::ServerConfig` (backed by the `ring` crypto provider) and performs a real in-process TLS handshake on every accepted TCP connection. Plaintext TCP clients and failed TLS handshakes are rejected without returning any plaintext application response.
+  - Authentication tokens in `ManagementRequest` are wrapped in `SecretString` and verified in constant time using `subtle::ConstantTimeEq`. Missing or invalid tokens are rejected with an `"unauthorized"` error over the established TLS session.
+  - Remote client helpers (`query_management_raw` / `query_management_raw_with_ca`) establish a real `rustls` TLS session using the system root certificate store (or an explicit CA PEM file) before transmitting the request payload.
 
 ## 5. Secret Redaction Behavior
 
-- **Configuration Secrets (`SecretString`)**:
-  - Sensitive configuration fields such as `management.auth_token` are wrapped in `SecretString` (`crates/rer/src/secret.rs`).
-  - `SecretString` masks values in `Debug` (`SecretString([REDACTED])`), `Display` (`[REDACTED]`), and `Serialize` (`"[REDACTED]"`).
+- **Configuration and Request Secrets (`SecretString`)**:
+  - Sensitive configuration fields such as `management.auth_token` and `ManagementRequest::auth_token` are wrapped in `SecretString` (`crates/rer/src/secret.rs`).
+  - `SecretString` masks values in `Debug` (`SecretString([REDACTED])`), `Display` (`[REDACTED]`), and `Serialize` (`"[REDACTED]"`), and zeroes its backing memory on drop via `zeroize`.
   - Effective configuration commands (`rer validate --effective`, `rer inspect --effective`, and `Config::to_effective()`) always output `"[REDACTED]"` for secret fields rather than plaintext.
 - **Protocol & Diagnostic Privacy**:
   - QUIC Connection IDs can be redacted in emitted diagnostic events by setting `quic.redact_connection_ids: true` (off by default).

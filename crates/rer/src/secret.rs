@@ -1,9 +1,11 @@
 use std::fmt;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// A wrapper for sensitive string values (e.g. authentication tokens, passwords, keys).
 ///
 /// This type ensures that secrets are not accidentally leaked through standard
-/// formatting (`Display`, `Debug`) or serialization (`Serialize`).
+/// formatting (`Display`, `Debug`) or serialization (`Serialize`), and zeroes
+/// backing memory when dropped.
 /// When serialized, `SecretString` is always rendered as `"[REDACTED]"`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(String);
@@ -17,6 +19,20 @@ impl SecretString {
     /// Explicitly reveals the secret string value when needed by authentication/security routines.
     pub fn expose_secret(&self) -> &str {
         &self.0
+    }
+}
+
+impl Zeroize for SecretString {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SecretString {}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 

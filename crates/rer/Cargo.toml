@@ -17,6 +17,14 @@ serde_path_to_error = { workspace = true }
 schemars = { workspace = true }
 libc = { workspace = true }
 socket2 = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+rustls-native-certs = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+rcgen = "0.13"
 
 [[bench]]
 name = "benchmarks"

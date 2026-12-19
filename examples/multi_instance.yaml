@@ -9,6 +9,10 @@ instances:
     management:
       enabled: true
       endpoint: "127.0.0.1:9091"
+      auth_token: "replace-with-edge-token"
+      tls:
+        cert_file: "/etc/rer/certs/edge.crt"
+        key_file: "/etc/rer/certs/edge.key"
     streams:
       - id: "edge-ingress"
         description: "Edge ingress UDP relay"
@@ -27,6 +31,10 @@ instances:
     management:
       enabled: true
       endpoint: "127.0.0.1:9092"
+      auth_token: "replace-with-hub-token"
+      tls:
+        cert_file: "/etc/rer/certs/hub.crt"
+        key_file: "/etc/rer/certs/hub.key"
     streams:
       - id: "hub-distribution"
         description: "Hub TCP-to-UDP distribution stream"

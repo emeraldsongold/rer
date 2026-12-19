@@ -9,12 +9,17 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 
 use crate::config::OperationalMode;
 use crate::diagnostics::DiagnosticEvent;
 use crate::health::{generate_health_report, StreamHealthReport};
 use crate::relay::{LogicalInterfaceStats, RelayHealthHandle};
+use crate::secret::SecretString;
 
 /// Management API wire protocol version (SPEC §9).
 pub const MGMT_API_VERSION: &str = "v1";
@@ -31,7 +36,7 @@ pub struct ManagementRequest {
     pub action: String,
     /// Optional authentication token for protected operations and remote endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_token: Option<String>,
+    pub auth_token: Option<SecretString>,
     /// Optional role restriction ("readonly" or "admin").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -586,12 +591,15 @@ pub fn process_management_request(
         };
     }
 
-    // 2. Authentication check
+    // 2. Authentication check (constant-time comparison to resist timing side-channels)
     if let Some(expected_token) = expected_auth_token {
-        let token_valid = request
-            .auth_token
-            .as_deref()
-            .is_some_and(|t| t == expected_token);
+        let token_valid = request.auth_token.as_ref().is_some_and(|t| {
+            bool::from(
+                t.expose_secret()
+                    .as_bytes()
+                    .ct_eq(expected_token.as_bytes()),
+            )
+        });
         if !token_valid {
             return ManagementResponse {
                 version: MGMT_API_VERSION.to_string(),
@@ -987,10 +995,10 @@ impl ManagementServer {
         })
     }
 
-    /// Starts an authenticated, encrypted remote management TCP listener.
+    /// Starts an authenticated, TLS-encrypted remote management TCP listener.
     ///
     /// # Errors
-    /// Returns `io::Error` if binding fails.
+    /// Returns `io::Error` if TLS material is invalid/missing or binding fails.
     pub fn start_remote(
         addr: &str,
         health_handle: RelayHealthHandle,
@@ -1017,19 +1025,14 @@ impl ManagementServer {
         key_file: String,
         shutdown_flag: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        // Enforce that cert and key files exist and are readable
-        if !Path::new(&cert_file).exists() {
+        if auth_token.trim().is_empty() {
             return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("TLS cert_file not found: '{cert_file}'"),
+                io::ErrorKind::InvalidInput,
+                "remote management requires a non-empty auth_token",
             ));
         }
-        if !Path::new(&key_file).exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("TLS key_file not found: '{key_file}'"),
-            ));
-        }
+        let tls_config = load_tls_server_config(Path::new(&cert_file), Path::new(&key_file))?;
+        let auth_token = SecretString::new(auth_token);
 
         let bind_addr = crate::relay::resolve_endpoint(addr)?;
         let listener = crate::relay::bind_tcp_listener(bind_addr)?;
@@ -1041,17 +1044,23 @@ impl ManagementServer {
             while !worker_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
                         let h_handle = health_handle.clone();
                         let token_clone = auth_token.clone();
+                        let tls_cfg = Arc::clone(&tls_config);
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            let mut reader = BufReader::new(&stream);
+                            let mut conn = match ServerConnection::new(tls_cfg) {
+                                Ok(c) => c,
+                                Err(_) => return,
+                            };
+                            let mut tls_stream = rustls::Stream::new(&mut conn, &mut stream);
+                            let mut reader = BufReader::new(&mut tls_stream);
                             let mut line = String::new();
                             match reader.read_line(&mut line) {
-                                Ok(0) | Err(_) => {
-                                    // Remote unauthenticated probes receive explicit unauthorized error
+                                Ok(0) => {
+                                    // Valid TLS connection closed/empty: return explicit unauthorized error over TLS
                                     let resp = ManagementResponse {
                                         version: MGMT_API_VERSION.to_string(),
                                         status: "error".to_string(),
@@ -1067,9 +1076,13 @@ impl ManagementServer {
                                         streams: None,
                                     };
                                     if let Ok(j) = serde_json::to_string(&resp) {
-                                        let _ = writeln!(stream, "{j}");
-                                        let _ = stream.flush();
+                                        let _ = writeln!(tls_stream, "{j}");
+                                        let _ = tls_stream.flush();
                                     }
+                                }
+                                Err(_) => {
+                                    // TLS handshake failure, plaintext connection, or read error:
+                                    // terminate connection without sending any plaintext application data.
                                 }
                                 Ok(_) => {
                                     let trimmed = line.trim();
@@ -1078,7 +1091,7 @@ impl ManagementServer {
                                             Ok(req) => process_management_request(
                                                 &req,
                                                 &h_handle,
-                                                Some(&token_clone),
+                                                Some(token_clone.expose_secret()),
                                                 true,
                                             ),
                                             Err(err) => ManagementResponse {
@@ -1097,8 +1110,8 @@ impl ManagementServer {
                                             },
                                         };
                                     if let Ok(j) = serde_json::to_string(&resp) {
-                                        let _ = writeln!(stream, "{j}");
-                                        let _ = stream.flush();
+                                        let _ = writeln!(tls_stream, "{j}");
+                                        let _ = tls_stream.flush();
                                     }
                                 }
                             }
@@ -1145,18 +1158,40 @@ impl ManagementServer {
                 let is_remote = crate::config::is_remote_endpoint(endpoint);
 
                 if is_remote {
-                    // Start remote server
-                    if let (Some(token), Some(tls)) = (&mgmt.auth_token, &mgmt.tls) {
-                        let mut srv = Self::start_remote_internal(
-                            endpoint,
-                            health_handle.clone(),
-                            token.expose_secret().to_string(),
-                            tls.cert_file.clone(),
-                            tls.key_file.clone(),
-                            Arc::clone(&shutdown_flag),
-                        )?;
-                        threads.append(&mut srv.threads);
+                    // All remote endpoints (including loopback TCP) require auth_token and TLS
+                    let token = mgmt.auth_token.as_ref().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "remote management endpoint '{endpoint}' requires 'auth_token'"
+                            ),
+                        )
+                    })?;
+                    if token.expose_secret().trim().is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "remote management endpoint '{endpoint}' requires a non-empty 'auth_token'"
+                            ),
+                        ));
                     }
+                    let tls = mgmt.tls.as_ref().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "remote management endpoint '{endpoint}' requires 'tls' with cert_file and key_file"
+                            ),
+                        )
+                    })?;
+                    let mut srv = Self::start_remote_internal(
+                        endpoint,
+                        health_handle.clone(),
+                        token.expose_secret().to_string(),
+                        tls.cert_file.clone(),
+                        tls.key_file.clone(),
+                        Arc::clone(&shutdown_flag),
+                    )?;
+                    threads.append(&mut srv.threads);
                 } else {
                     // Local Unix domain socket
                     let sock_path = PathBuf::from(endpoint);
@@ -1391,19 +1426,226 @@ impl Drop for ManagementServer {
 }
 
 // ============================================================================
+// TLS helpers (rustls + ring)
+// ============================================================================
+
+#[allow(deprecated)]
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn load_tls_server_config(cert_file: &Path, key_file: &Path) -> io::Result<Arc<ServerConfig>> {
+    if !cert_file.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("TLS cert_file not found: '{}'", cert_file.display()),
+        ));
+    }
+    if !key_file.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("TLS key_file not found: '{}'", key_file.display()),
+        ));
+    }
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_file)
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "failed to read TLS cert_file '{}': {e}",
+                    cert_file.display()
+                ),
+            )
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "failed to parse PEM certificates in '{}': {e}",
+                    cert_file.display()
+                ),
+            )
+        })?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "no PEM certificates found in TLS cert_file '{}'",
+                cert_file.display()
+            ),
+        ));
+    }
+
+    let key = PrivateKeyDer::from_pem_file(key_file).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "failed to load TLS private key from '{}': {e}",
+                key_file.display()
+            ),
+        )
+    })?;
+
+    let provider = tls_crypto_provider();
+    let server_config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS config error: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid TLS certificate/key pair: {e}"),
+            )
+        })?;
+
+    Ok(Arc::new(server_config))
+}
+
+/// Builds a `rustls::ClientConfig` trusting either the specified CA certificate PEM file
+/// or the operating system's native root certificate store.
+fn build_tls_client_config(ca_cert_path: Option<&Path>) -> io::Result<Arc<ClientConfig>> {
+    let mut root_store = RootCertStore::empty();
+    if let Some(ca_path) = ca_cert_path {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to read CA cert file '{}': {e}", ca_path.display()),
+                )
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to parse CA cert PEM '{}': {e}", ca_path.display()),
+                )
+            })?;
+        if certs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("no certificates found in CA file '{}'", ca_path.display()),
+            ));
+        }
+        let (added, _) = root_store.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "no valid root certificates could be loaded from '{}'",
+                    ca_path.display()
+                ),
+            ));
+        }
+    } else {
+        let loaded = rustls_native_certs::load_native_certs();
+        if loaded.certs.is_empty() && !loaded.errors.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "failed to load native root certificates: {:?}",
+                    loaded.errors
+                ),
+            ));
+        }
+        root_store.add_parsable_certificates(loaded.certs);
+    }
+
+    let provider = tls_crypto_provider();
+    let client_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS config error: {e}")))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+
+    Ok(Arc::new(client_config))
+}
+
+/// Extracts the TLS `ServerName` (DNS name or IP address) from a remote endpoint string.
+fn extract_tls_server_name(endpoint: &str) -> io::Result<ServerName<'static>> {
+    let stripped = endpoint
+        .trim()
+        .trim_start_matches("tcp://")
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_part = if stripped.starts_with('[') {
+        if let Some(close_idx) = stripped.find(']') {
+            &stripped[1..close_idx]
+        } else {
+            stripped
+        }
+    } else if let Some(idx) = stripped.rfind(':') {
+        &stripped[..idx]
+    } else {
+        stripped
+    };
+    let clean_host = host_part
+        .trim_matches('[')
+        .trim_matches(']')
+        .split('%')
+        .next()
+        .unwrap_or(host_part);
+
+    ServerName::try_from(clean_host.to_string()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid TLS server name extracted from endpoint '{endpoint}': {e}"),
+        )
+    })
+}
+
+/// Wire-only representation of `ManagementRequest` that exposes `auth_token` strictly
+/// when serializing an outbound request over TLS or a local Unix domain socket.
+#[derive(Serialize)]
+struct WireManagementRequest<'a> {
+    version: &'a str,
+    action: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<&'a serde_json::Value>,
+}
+
+// ============================================================================
 // Client query functions
 // ============================================================================
 
-/// Sends a management request to the endpoint (Unix domain socket or TCP) and parses response.
+/// Sends a management request to the endpoint (Unix domain socket or TLS-encrypted TCP)
+/// using the operating system root certificate store for remote endpoints.
 ///
 /// # Errors
-/// Returns `io::Error` if connection, serialization, or request fails.
+/// Returns `io::Error` if connection, TLS handshake, serialization, or request fails.
 pub fn query_management_raw(
     endpoint: &str,
     request: &ManagementRequest,
     timeout: Duration,
 ) -> io::Result<ManagementResponse> {
-    let req_json = serde_json::to_string(request).map_err(|e| {
+    query_management_raw_with_ca(endpoint, request, timeout, None)
+}
+
+/// Sends a management request to the endpoint (Unix domain socket or TLS-encrypted TCP),
+/// optionally trusting a custom CA certificate PEM file for remote TLS verification.
+///
+/// # Errors
+/// Returns `io::Error` if connection, TLS handshake, serialization, or request fails.
+pub fn query_management_raw_with_ca(
+    endpoint: &str,
+    request: &ManagementRequest,
+    timeout: Duration,
+    ca_cert_path: Option<&Path>,
+) -> io::Result<ManagementResponse> {
+    let wire_req = WireManagementRequest {
+        version: &request.version,
+        action: &request.action,
+        auth_token: request.auth_token.as_ref().map(SecretString::expose_secret),
+        role: request.role.as_deref(),
+        params: request.params.as_ref(),
+    };
+    let req_json = serde_json::to_string(&wire_req).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("failed to serialize request: {e}"),
@@ -1412,14 +1654,24 @@ pub fn query_management_raw(
 
     let is_remote = crate::config::is_remote_endpoint(endpoint);
     let response_line = if is_remote {
+        let server_name = extract_tls_server_name(endpoint)?;
+        let client_config = build_tls_client_config(ca_cert_path)?;
         let target_addr = crate::relay::resolve_endpoint(endpoint)?;
-        let mut stream = TcpStream::connect_timeout(&target_addr, timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        writeln!(stream, "{req_json}")?;
-        stream.flush()?;
+        let mut tcp = TcpStream::connect_timeout(&target_addr, timeout)?;
+        tcp.set_read_timeout(Some(timeout))?;
+        tcp.set_write_timeout(Some(timeout))?;
 
-        let mut reader = BufReader::new(stream);
+        let mut conn = ClientConnection::new(client_config, server_name).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("failed to initialize TLS client connection: {e}"),
+            )
+        })?;
+        let mut tls_stream = rustls::Stream::new(&mut conn, &mut tcp);
+        writeln!(tls_stream, "{req_json}")?;
+        tls_stream.flush()?;
+
+        let mut reader = BufReader::new(tls_stream);
         let mut line = String::new();
         reader.read_line(&mut line)?;
         line
@@ -1464,7 +1716,7 @@ pub fn query_status(
     let req = ManagementRequest {
         version: MGMT_API_VERSION.to_string(),
         action: "status".to_string(),
-        auth_token: auth_token.map(String::from),
+        auth_token: auth_token.map(SecretString::new),
         role: None,
         params: None,
     };
@@ -1501,7 +1753,7 @@ pub fn query_streams(
     let req = ManagementRequest {
         version: MGMT_API_VERSION.to_string(),
         action: "streams".to_string(),
-        auth_token: auth_token.map(String::from),
+        auth_token: auth_token.map(SecretString::new),
         role: None,
         params: None,
     };
@@ -1538,7 +1790,7 @@ pub fn query_inspect(
     let req = ManagementRequest {
         version: MGMT_API_VERSION.to_string(),
         action: "inspect".to_string(),
-        auth_token: auth_token.map(String::from),
+        auth_token: auth_token.map(SecretString::new),
         role: None,
         params: None,
     };
@@ -1575,7 +1827,7 @@ pub fn query_metrics(
     let req = ManagementRequest {
         version: MGMT_API_VERSION.to_string(),
         action: "metrics".to_string(),
-        auth_token: auth_token.map(String::from),
+        auth_token: auth_token.map(SecretString::new),
         role: None,
         params: None,
     };
@@ -1612,7 +1864,7 @@ pub fn query_version(
     let req = ManagementRequest {
         version: MGMT_API_VERSION.to_string(),
         action: "version".to_string(),
-        auth_token: auth_token.map(String::from),
+        auth_token: auth_token.map(SecretString::new),
         role: None,
         params: None,
     };
@@ -1651,7 +1903,7 @@ pub fn query_events(
     let req = ManagementRequest {
         version: MGMT_API_VERSION.to_string(),
         action: "events".to_string(),
-        auth_token: auth_token.map(String::from),
+        auth_token: auth_token.map(SecretString::new),
         role: None,
         params,
     };

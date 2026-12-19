@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use rer::config::{Config, OperationalMode};
 use rer::management::{
-    query_events, query_status, ManagementRequest, ManagementResponse, ManagementServer,
-    OperationType, MGMT_API_VERSION,
+    query_events, query_management_raw_with_ca, query_status, ManagementRequest,
+    ManagementResponse, ManagementServer, OperationType, MGMT_API_VERSION,
 };
 use rer::relay::Relay;
+use rer::secret::SecretString;
 use rer::sim::{GeneratorConfig, Packet, TrafficGenerator, TrafficReceiver};
 
 fn rer_bin() -> PathBuf {
@@ -22,6 +23,17 @@ fn rer_bin() -> PathBuf {
 fn pick_unused_port() -> u16 {
     let sock = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral UDP");
     sock.local_addr().expect("local addr").port()
+}
+
+fn generate_test_tls_cert(tag: &str, port: u16) -> (PathBuf, PathBuf) {
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("generate self-signed test cert");
+    let cert_file = std::env::temp_dir().join(format!("rer_test_cert_{tag}_{port}.pem"));
+    let key_file = std::env::temp_dir().join(format!("rer_test_key_{tag}_{port}.pem"));
+    fs::write(&cert_file, cert.cert.pem()).expect("write cert PEM");
+    fs::write(&key_file, cert.key_pair.serialize_pem()).expect("write key PEM");
+    (cert_file, key_file)
 }
 
 // ============================================================================
@@ -399,11 +411,8 @@ fn test_remote_management_authentication_and_encryption() {
     let port = pick_unused_port();
     let remote_addr = format!("127.0.0.1:{port}");
 
-    // Create temporary dummy cert and key files
-    let cert_file = std::env::temp_dir().join(format!("test_cert_{}.crt", port));
-    let key_file = std::env::temp_dir().join(format!("test_key_{}.key", port));
-    fs::write(&cert_file, "DUMMY_TLS_CERT").expect("write cert");
-    fs::write(&key_file, "DUMMY_TLS_KEY").expect("write key");
+    // Generate real self-signed TLS certificate and private key for loopback
+    let (cert_file, key_file) = generate_test_tls_cert("mgmt", port);
 
     let yaml = format!(
         r#"
@@ -444,50 +453,94 @@ instances:
 
     thread::sleep(Duration::from_millis(50));
 
-    // Connect to remote TCP endpoint
-    // Case 1: Unauthenticated request -> Rejected with "unauthorized"
-    let mut tcp = TcpStream::connect(&remote_addr).expect("connect remote TCP");
-    let unauth_req = serde_json::json!({
-        "version": MGMT_API_VERSION,
-        "action": "status"
-    });
-    writeln!(tcp, "{unauth_req}").expect("write");
-    let mut reader = BufReader::new(tcp);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let resp: ManagementResponse = serde_json::from_str(&line).expect("parse response");
-    assert_eq!(resp.status, "error");
-    assert_eq!(resp.error.unwrap().code, "unauthorized");
-
-    // Case 2: Request with wrong token -> Rejected with "unauthorized"
-    let mut tcp = TcpStream::connect(&remote_addr).expect("connect remote TCP");
-    let wrong_token_req = serde_json::json!({
-        "version": MGMT_API_VERSION,
-        "action": "status",
-        "auth_token": "wrong-token"
-    });
-    writeln!(tcp, "{wrong_token_req}").expect("write");
-    let mut reader = BufReader::new(tcp);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let resp: ManagementResponse = serde_json::from_str(&line).expect("parse response");
-    assert_eq!(resp.status, "error");
-    assert_eq!(resp.error.unwrap().code, "unauthorized");
-
-    // Case 3: Request with valid auth token -> Succeeds
-    let mut tcp = TcpStream::connect(&remote_addr).expect("connect remote TCP");
-    let auth_req = serde_json::json!({
+    // Case 0: Plaintext TCP request (no TLS handshake) MUST be rejected without plaintext JSON response
+    let mut plain_tcp = TcpStream::connect(&remote_addr).expect("connect remote TCP");
+    plain_tcp
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    let plain_req = serde_json::json!({
         "version": MGMT_API_VERSION,
         "action": "status",
         "auth_token": "super-secret-token"
     });
-    writeln!(tcp, "{auth_req}").expect("write");
-    let mut reader = BufReader::new(tcp);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let resp: ManagementResponse = serde_json::from_str(&line).expect("parse response");
+    let _ = writeln!(plain_tcp, "{plain_req}");
+    let _ = plain_tcp.flush();
+    let mut plain_buf = [0u8; 256];
+    let plain_res = std::io::Read::read(&mut plain_tcp, &mut plain_buf);
+    match plain_res {
+        Ok(0) | Err(_) => {
+            // Expected: server terminated connection or failed TLS handshake
+        }
+        Ok(n) => {
+            let received = &plain_buf[..n];
+            assert!(
+                serde_json::from_slice::<ManagementResponse>(received).is_err(),
+                "Remote management must never return plaintext JSON response to a non-TLS client"
+            );
+        }
+    }
+
+    // Case 1: Unauthenticated request over TLS -> Rejected with "unauthorized"
+    let unauth_req = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "status".to_string(),
+        auth_token: None,
+        role: None,
+        params: None,
+    };
+    let resp = query_management_raw_with_ca(
+        &remote_addr,
+        &unauth_req,
+        Duration::from_secs(2),
+        Some(&cert_file),
+    )
+    .expect("TLS request without token should return unauthorized envelope");
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error.unwrap().code, "unauthorized");
+
+    // Case 2: Request with wrong token over TLS -> Rejected with "unauthorized"
+    let wrong_token_req = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "status".to_string(),
+        auth_token: Some(SecretString::new("wrong-token")),
+        role: None,
+        params: None,
+    };
+    let resp = query_management_raw_with_ca(
+        &remote_addr,
+        &wrong_token_req,
+        Duration::from_secs(2),
+        Some(&cert_file),
+    )
+    .expect("TLS request with wrong token should return unauthorized envelope");
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error.unwrap().code, "unauthorized");
+
+    // Case 3: Request with valid auth token over TLS -> Succeeds
+    let auth_req = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "status".to_string(),
+        auth_token: Some(SecretString::new("super-secret-token")),
+        role: None,
+        params: None,
+    };
+    let resp = query_management_raw_with_ca(
+        &remote_addr,
+        &auth_req,
+        Duration::from_secs(2),
+        Some(&cert_file),
+    )
+    .expect("TLS request with valid token must succeed");
     assert_eq!(resp.status, "ok", "Authorized remote request must succeed");
     assert_eq!(resp.action.unwrap(), "status");
+
+    // Case 4: Client that does NOT trust the self-signed cert must fail TLS handshake
+    let untrusted_res =
+        query_management_raw_with_ca(&remote_addr, &auth_req, Duration::from_secs(2), None);
+    assert!(
+        untrusted_res.is_err(),
+        "TLS client must reject untrusted self-signed certificate when no CA is configured"
+    );
 
     mgmt_server.stop();
     relay.stop();
@@ -648,10 +701,7 @@ instance:
 fn test_management_events_unauthorized_caller_refused() {
     let port = pick_unused_port();
     let remote_addr = format!("127.0.0.1:{port}");
-    let cert_file = std::env::temp_dir().join(format!("unauth_cert_{}.crt", port));
-    let key_file = std::env::temp_dir().join(format!("unauth_key_{}.key", port));
-    fs::write(&cert_file, "DUMMY_TLS_CERT").expect("write cert");
-    fs::write(&key_file, "DUMMY_TLS_KEY").expect("write key");
+    let (cert_file, key_file) = generate_test_tls_cert("unauth_events", port);
 
     let yaml = format!(
         r#"
@@ -690,53 +740,63 @@ instance:
 
     thread::sleep(Duration::from_millis(50));
 
-    // Remote caller without auth_token must be refused
-    let mut tcp = TcpStream::connect(&remote_addr).expect("connect remote TCP");
-    let unauth_req = serde_json::json!({
-        "version": MGMT_API_VERSION,
-        "action": "events"
-    });
-    writeln!(tcp, "{unauth_req}").expect("write");
-    let mut reader = BufReader::new(tcp);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let resp: ManagementResponse = serde_json::from_str(&line).expect("parse response");
+    // Remote caller without auth_token over TLS must be refused
+    let unauth_req = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "events".to_string(),
+        auth_token: None,
+        role: None,
+        params: None,
+    };
+    let resp = query_management_raw_with_ca(
+        &remote_addr,
+        &unauth_req,
+        Duration::from_secs(2),
+        Some(&cert_file),
+    )
+    .expect("TLS request without token");
     assert_eq!(
         resp.status, "error",
         "Unauthorized remote caller to 'events' must be refused"
     );
     assert_eq!(resp.error.unwrap().code, "unauthorized");
 
-    // Remote caller with wrong token must be refused
-    let mut tcp = TcpStream::connect(&remote_addr).expect("connect remote TCP");
-    let wrong_req = serde_json::json!({
-        "version": MGMT_API_VERSION,
-        "action": "recent_events",
-        "auth_token": "wrong-token"
-    });
-    writeln!(tcp, "{wrong_req}").expect("write");
-    let mut reader = BufReader::new(tcp);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let resp: ManagementResponse = serde_json::from_str(&line).expect("parse response");
+    // Remote caller with wrong token over TLS must be refused
+    let wrong_req = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "recent_events".to_string(),
+        auth_token: Some(SecretString::new("wrong-token")),
+        role: None,
+        params: None,
+    };
+    let resp = query_management_raw_with_ca(
+        &remote_addr,
+        &wrong_req,
+        Duration::from_secs(2),
+        Some(&cert_file),
+    )
+    .expect("TLS request with wrong token");
     assert_eq!(
         resp.status, "error",
         "Remote caller with wrong token to 'recent_events' must be refused"
     );
     assert_eq!(resp.error.unwrap().code, "unauthorized");
 
-    // Remote caller with valid auth token must succeed
-    let mut tcp = TcpStream::connect(&remote_addr).expect("connect remote TCP");
-    let auth_req = serde_json::json!({
-        "version": MGMT_API_VERSION,
-        "action": "events",
-        "auth_token": "secret-token-123"
-    });
-    writeln!(tcp, "{auth_req}").expect("write");
-    let mut reader = BufReader::new(tcp);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let resp: ManagementResponse = serde_json::from_str(&line).expect("parse response");
+    // Remote caller with valid auth token over TLS must succeed
+    let auth_req = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "events".to_string(),
+        auth_token: Some(SecretString::new("secret-token-123")),
+        role: None,
+        params: None,
+    };
+    let resp = query_management_raw_with_ca(
+        &remote_addr,
+        &auth_req,
+        Duration::from_secs(2),
+        Some(&cert_file),
+    )
+    .expect("TLS request with valid token");
     assert_eq!(
         resp.status, "ok",
         "Authorized remote caller to 'events' must succeed"
@@ -1021,4 +1081,115 @@ fn test_cli_diagnose_nonexistent_socket() {
     let stderr = String::from_utf8(out.stderr).expect("utf8 stderr");
     assert!(!stderr.is_empty(), "must print error to stderr");
     assert!(stderr.contains("cannot connect") || stderr.contains("Error:"));
+}
+
+#[test]
+fn test_loopback_remote_management_validation_and_startup_consistency() {
+    let port = pick_unused_port();
+    let yaml_no_tls_or_auth = format!(
+        r#"
+version: "1"
+instances:
+  - id: "loopback-no-tls"
+    management:
+      enabled: true
+      endpoint: "127.0.0.1:{port}"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:0"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:0"
+"#
+    );
+    let config = Config::from_yaml_str(&yaml_no_tls_or_auth).expect("parse config");
+    let errors = config.validate();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.reason.contains("requires authentication")),
+        "Loopback remote management without auth_token must fail validation: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.reason.contains("requires encryption")),
+        "Loopback remote management without tls must fail validation: {errors:?}"
+    );
+
+    let relay = Relay::start(&config).expect("start relay");
+    let fallback_sock = std::env::temp_dir().join(format!("fallback_loopback_{port}.sock"));
+    let start_err =
+        ManagementServer::start_from_config(&config, relay.health_handle(), &fallback_sock);
+    assert!(
+        start_err.is_err(),
+        "start_from_config must fail consistently for loopback remote endpoint missing auth_token/tls"
+    );
+    relay.stop();
+    let _ = fs::remove_file(&fallback_sock);
+}
+
+#[test]
+fn test_management_request_auth_token_redaction_and_invalid_tls_files() {
+    let secret_token = "ultra-secret-bearer-token-42";
+    let req = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "status".to_string(),
+        auth_token: Some(SecretString::new(secret_token)),
+        role: None,
+        params: None,
+    };
+
+    let dbg = format!("{req:?}");
+    assert!(!dbg.contains(secret_token), "Debug must redact auth_token");
+    assert!(dbg.contains("[REDACTED]"));
+
+    let serialized = serde_json::to_string(&req).expect("serialize request");
+    assert!(
+        !serialized.contains(secret_token),
+        "Serialize must redact auth_token"
+    );
+    assert!(serialized.contains("[REDACTED]"));
+
+    // Invalid (non-PEM) cert/key files must be rejected at startup
+    let port = pick_unused_port();
+    let cert_file = std::env::temp_dir().join(format!("bad_cert_{port}.pem"));
+    let key_file = std::env::temp_dir().join(format!("bad_key_{port}.pem"));
+    fs::write(&cert_file, "NOT_A_VALID_PEM_CERT").expect("write bad cert");
+    fs::write(&key_file, "NOT_A_VALID_PEM_KEY").expect("write bad key");
+
+    let config = Config::from_yaml_str(
+        r#"
+version: "1"
+instances:
+  - id: "bad-tls-node"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:0"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:0"
+"#,
+    )
+    .expect("parse config");
+    let relay = Relay::start(&config).expect("start relay");
+    let res = ManagementServer::start_remote(
+        &format!("127.0.0.1:{port}"),
+        relay.health_handle(),
+        secret_token.to_string(),
+        cert_file.display().to_string(),
+        key_file.display().to_string(),
+    );
+    assert!(
+        res.is_err(),
+        "start_remote must reject invalid non-PEM cert/key files"
+    );
+
+    relay.stop();
+    let _ = fs::remove_file(&cert_file);
+    let _ = fs::remove_file(&key_file);
 }
