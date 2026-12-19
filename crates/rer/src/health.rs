@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -126,6 +126,9 @@ pub fn generate_health_report(handle: &RelayHealthHandle) -> HealthReport {
     }
 }
 
+/// Maximum response size accepted by `query_health` in bytes (1 MiB).
+const MAX_HEALTH_RESPONSE_BYTES: u64 = 1024 * 1024;
+
 /// Queries health status from a running RER relay via its Unix domain socket.
 ///
 /// # Errors
@@ -139,12 +142,22 @@ pub fn query_health(socket_path: &Path, timeout: Duration) -> io::Result<HealthR
         "version": "v1",
         "action": "health"
     });
-    let _ = writeln!(stream, "{req}");
-    let _ = stream.flush();
+    writeln!(stream, "{req}")?;
+    stream.flush()?;
 
-    let mut reader = BufReader::new(stream);
+    let reader = BufReader::new(stream);
     let mut response_line = String::new();
-    reader.read_line(&mut response_line)?;
+    let bytes_read = reader
+        .take(MAX_HEALTH_RESPONSE_BYTES)
+        .read_line(&mut response_line)?;
+    if bytes_read as u64 == MAX_HEALTH_RESPONSE_BYTES && !response_line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "health response exceeded maximum allowed size of {MAX_HEALTH_RESPONSE_BYTES} bytes"
+            ),
+        ));
+    }
 
     if let Ok(envelope) = serde_json::from_str::<serde_json::Value>(&response_line) {
         if let Some(data) = envelope.get("data") {
@@ -160,4 +173,146 @@ pub fn query_health(socket_path: &Path, timeout: Duration) -> io::Result<HealthR
             format!("invalid health report JSON: {err}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    struct TempSocket {
+        path: PathBuf,
+    }
+
+    impl TempSocket {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rer_health_test_{label}_{}_{id}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self { path }
+        }
+    }
+
+    impl Drop for TempSocket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn sample_report() -> HealthReport {
+        HealthReport {
+            status: STATUS_HEALTHY.to_string(),
+            version: crate::version().to_string(),
+            uptime_seconds: 12,
+            streams: vec![],
+        }
+    }
+
+    #[test]
+    fn query_health_reads_envelope_response() {
+        let sock = TempSocket::new("envelope");
+        let listener = UnixListener::bind(&sock.path).unwrap();
+        let expected = sample_report();
+        let payload = serde_json::json!({ "ok": true, "data": expected });
+
+        let handle = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req_line = String::new();
+            BufReader::new(&conn).read_line(&mut req_line).unwrap();
+            writeln!(conn, "{payload}").unwrap();
+            conn.flush().unwrap();
+        });
+
+        let actual = query_health(&sock.path, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn query_health_reads_direct_json_response() {
+        let sock = TempSocket::new("direct");
+        let listener = UnixListener::bind(&sock.path).unwrap();
+        let expected = sample_report();
+        let payload = serde_json::to_string(&expected).unwrap();
+
+        let handle = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req_line = String::new();
+            BufReader::new(&conn).read_line(&mut req_line).unwrap();
+            writeln!(conn, "{payload}").unwrap();
+            conn.flush().unwrap();
+        });
+
+        let actual = query_health(&sock.path, Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn query_health_rejects_oversized_response() {
+        let sock = TempSocket::new("oversized");
+        let listener = UnixListener::bind(&sock.path).unwrap();
+
+        let handle = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req_line = String::new();
+            BufReader::new(&conn).read_line(&mut req_line).unwrap();
+            let oversized = vec![b'x'; MAX_HEALTH_RESPONSE_BYTES as usize + 64];
+            let _ = conn.write_all(&oversized);
+        });
+
+        let err = query_health(&sock.path, Duration::from_secs(2)).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeded maximum allowed size"));
+    }
+
+    #[test]
+    fn query_health_rejects_invalid_json() {
+        let sock = TempSocket::new("invalid_json");
+        let listener = UnixListener::bind(&sock.path).unwrap();
+
+        let handle = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req_line = String::new();
+            BufReader::new(&conn).read_line(&mut req_line).unwrap();
+            writeln!(conn, "not-valid-json").unwrap();
+        });
+
+        let err = query_health(&sock.path, Duration::from_secs(2)).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn query_health_propagates_write_error_on_closed_peer() {
+        let sock = TempSocket::new("closed_peer");
+        let listener = UnixListener::bind(&sock.path).unwrap();
+
+        let handle = thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let _ = conn.shutdown(std::net::Shutdown::Both);
+            drop(conn);
+        });
+
+        let err = query_health(&sock.path, Duration::from_secs(2)).unwrap_err();
+        handle.join().unwrap();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::InvalidData
+                    | io::ErrorKind::UnexpectedEof
+            ),
+            "unexpected error kind: {err:?}"
+        );
+    }
 }
