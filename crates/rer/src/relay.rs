@@ -471,6 +471,18 @@ pub struct BoundedQueue {
     drop_policy: DropPolicy,
 }
 
+/// Soft upper bound on initial `VecDeque` pre-allocation so huge configured
+/// queue sizes do not trigger immediate OOM or capacity overflow panics.
+const MAX_INITIAL_QUEUE_PREALLOC: usize = 4096;
+
+/// Acquires a mutex guard, recovering the inner value if the lock was poisoned.
+fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, context: &str) -> std::sync::MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        eprintln!("[relay] recovering from poisoned mutex ({context})");
+        poisoned.into_inner()
+    })
+}
+
 impl BoundedQueue {
     /// Creates a new bounded queue with specified capacity and drop policy.
     #[must_use]
@@ -480,8 +492,9 @@ impl BoundedQueue {
         } else {
             max_queue_size
         };
+        let initial_capacity = capacity.min(MAX_INITIAL_QUEUE_PREALLOC);
         Self {
-            queue: VecDeque::with_capacity(capacity),
+            queue: VecDeque::with_capacity(initial_capacity),
             max_queue_size: capacity,
             drop_policy,
         }
@@ -767,21 +780,7 @@ impl TcpDestinationConnection {
             ));
         };
 
-        let write_res = match self.framing {
-            FramingMode::LengthPrefix => {
-                let frame = framing::encode_frame(payload);
-                s.write_all(&frame)
-            }
-            FramingMode::Kiss => {
-                let frame = framing::encode_kiss_frame(payload);
-                s.write_all(&frame)
-            }
-            FramingMode::Ccsds
-            | FramingMode::Mavlink
-            | FramingMode::Mqtt
-            | FramingMode::ModbusTcp
-            | FramingMode::Dnp3 => s.write_all(payload),
-        };
+        let write_res = framing::write_frame_with_mode(s, self.framing, payload);
 
         match write_res {
             Ok(()) => {
@@ -880,7 +879,7 @@ fn process_ccsds_ingress(payload: &[u8], ctx: &CcsdsIngressContext<'_>) -> Optio
         Err(parse_err) => {
             stats.validation_errors.fetch_add(1, Ordering::Relaxed);
             if let Some(t) = ccsds_tracker {
-                t.lock().unwrap().record_validation_error();
+                lock_or_recover(t, "validation tracker").record_validation_error();
             }
 
             if !ccsds_cfg.passthrough_on_error {
@@ -960,7 +959,7 @@ fn process_ccsds_ingress(payload: &[u8], ctx: &CcsdsIngressContext<'_>) -> Optio
             if ccsds_cfg.track_sequences {
                 if let Some(t) = ccsds_tracker {
                     let tracking_ev = {
-                        let mut tracker = t.lock().unwrap();
+                        let mut tracker = lock_or_recover(t, "protocol tracker");
                         tracker.record_header(&header)
                     };
                     if let Some(ev) = tracking_ev {
@@ -1124,7 +1123,7 @@ fn process_mavlink_ingress(
 
             stats.validation_errors.fetch_add(1, Ordering::Relaxed);
             if let Some(t) = mavlink_tracker {
-                t.lock().unwrap().record_validation_error();
+                lock_or_recover(t, "validation tracker").record_validation_error();
             }
 
             if !mavlink_cfg.passthrough_on_error {
@@ -1232,7 +1231,7 @@ fn process_mavlink_ingress(
             if mavlink_cfg.track_sequences {
                 if let Some(t) = mavlink_tracker {
                     let tracking_ev = {
-                        let mut tracker = t.lock().unwrap();
+                        let mut tracker = lock_or_recover(t, "protocol tracker");
                         tracker.record_header(&header)
                     };
                     if let Some(ev) = tracking_ev {
@@ -1494,7 +1493,7 @@ pub fn process_rtp_ingress(payload: &[u8], ctx: &RtpIngressContext<'_>) -> Optio
         if rtp_cfg.track_sequences {
             if let Some(t) = rtp_tracker {
                 let tracking_ev = {
-                    let mut tracker = t.lock().unwrap();
+                    let mut tracker = lock_or_recover(t, "protocol tracker");
                     tracker.record_sequence(header.sequence_number)
                 };
                 match tracking_ev {
@@ -3565,7 +3564,8 @@ impl StreamRunner {
                                 };
 
                                 let (generic_seq, hex_prev, ascii_prev) = {
-                                    let mut tracker = recv_seq_tracker.lock().unwrap();
+                                    let mut tracker =
+                                        lock_or_recover(&recv_seq_tracker, "udp sequence tracker");
                                     if tracker.is_enabled() {
                                         let _ = tracker.process_packet(payload_slice);
                                         let seq = tracker.extract_sequence(payload_slice);
@@ -3797,7 +3797,7 @@ impl StreamRunner {
                                 };
 
                                 let push_result = {
-                                    let mut q = recv_queue.lock().unwrap();
+                                    let mut q = lock_or_recover(&recv_queue, "receive queue");
                                     let res = q.push(datagram);
                                     recv_stats
                                         .queue_depth
@@ -4199,8 +4199,10 @@ impl StreamRunner {
                                                         );
 
                                                         let (generic_seq, hex_prev, ascii_prev) = {
-                                                            let mut tracker =
-                                                                cl_seq_tracker.lock().unwrap();
+                                                            let mut tracker = lock_or_recover(
+                                                                &cl_seq_tracker,
+                                                                "tcp client sequence tracker",
+                                                            );
                                                             if tracker.is_enabled() {
                                                                 let _ = tracker
                                                                     .process_packet(&payload);
@@ -4427,7 +4429,10 @@ impl StreamRunner {
                                                         };
 
                                                         let push_res = {
-                                                            let mut q = cl_queue.lock().unwrap();
+                                                            let mut q = lock_or_recover(
+                                                                &cl_queue,
+                                                                "tcp client queue",
+                                                            );
                                                             let res = q.push(datagram);
                                                             cl_stats.queue_depth.store(
                                                                 q.len() as u64,
@@ -4884,8 +4889,10 @@ impl StreamRunner {
                                                     );
 
                                                     let (generic_seq, hex_prev, ascii_prev) = {
-                                                        let mut tracker =
-                                                            conn_seq_tracker.lock().unwrap();
+                                                        let mut tracker = lock_or_recover(
+                                                            &conn_seq_tracker,
+                                                            "tcp conn sequence tracker",
+                                                        );
                                                         if tracker.is_enabled() {
                                                             let _ =
                                                                 tracker.process_packet(&payload);
@@ -5093,7 +5100,10 @@ impl StreamRunner {
                                                     };
 
                                                     let push_res = {
-                                                        let mut q = recv_queue.lock().unwrap();
+                                                        let mut q = lock_or_recover(
+                                                            &recv_queue,
+                                                            "receive queue",
+                                                        );
                                                         let res = q.push(datagram);
                                                         recv_stats.queue_depth.store(
                                                             q.len() as u64,
@@ -5399,7 +5409,7 @@ impl StreamRunner {
 
                 // Retrieve next datagram if not holding one from retry
                 if held_datagram.is_none() {
-                    let mut q = fwd_queue.lock().unwrap();
+                    let mut q = lock_or_recover(&fwd_queue, "forwarder queue");
                     while q.is_empty() {
                         if fwd_shutdown.load(Ordering::Relaxed)
                             && fwd_done_flag.load(Ordering::Relaxed)
@@ -5408,7 +5418,12 @@ impl StreamRunner {
                         }
                         let (new_q, timeout_result) = fwd_condvar
                             .wait_timeout(q, Duration::from_millis(100))
-                            .unwrap();
+                            .unwrap_or_else(|poisoned| {
+                                eprintln!(
+                                    "[relay] recovering from poisoned queue condvar (forwarder)"
+                                );
+                                poisoned.into_inner()
+                            });
                         q = new_q;
                         if timeout_result.timed_out()
                             && fwd_shutdown.load(Ordering::Relaxed)
@@ -5454,62 +5469,41 @@ impl StreamRunner {
                                         Some(dest_path),
                                     ) {
                                         Ok(target_addr) => {
-                                            let socket_res = match target_addr {
-                                                SocketAddr::V4(_) => ipv4_socket
-                                                    .as_ref()
-                                                    .ok_or_else(|| {
+                                            let selected_socket = match target_addr {
+                                                SocketAddr::V4(_) => {
+                                                    ipv4_socket.as_ref().ok_or_else(|| {
                                                         io::Error::new(
                                                             io::ErrorKind::AddrNotAvailable,
                                                             "IPv4 socket unavailable",
                                                         )
                                                     })
-                                                    .and_then(|s| {
-                                                        if target_addr.ip().is_multicast() {
-                                                            let mcast_opt = dest
-                                                                .multicast
-                                                                .as_ref()
-                                                                .or(fwd_stream_multicast.as_ref());
-                                                            if let Some(mcast) = mcast_opt {
-                                                                if let Some(ttl) = mcast.ttl {
-                                                                    s.set_multicast_ttl_v4(ttl)?;
-                                                                }
-                                                                let _ = s.set_multicast_loop_v4(
-                                                                    mcast.loopback,
-                                                                );
-                                                            }
-                                                        }
-                                                        s.send_to(&datagram.payload, target_addr)
-                                                    }),
-                                                SocketAddr::V6(_) => ipv6_socket
-                                                    .as_ref()
-                                                    .ok_or_else(|| {
+                                                }
+                                                SocketAddr::V6(_) => {
+                                                    ipv6_socket.as_ref().ok_or_else(|| {
                                                         io::Error::new(
                                                             io::ErrorKind::AddrNotAvailable,
                                                             "IPv6 socket unavailable",
                                                         )
                                                     })
-                                                    .and_then(|s| {
-                                                        if target_addr.ip().is_multicast() {
-                                                            let mcast_opt = dest
-                                                                .multicast
-                                                                .as_ref()
-                                                                .or(fwd_stream_multicast.as_ref());
-                                                            if let Some(mcast) = mcast_opt {
-                                                                if let Some(ttl) = mcast.ttl {
-                                                                    let _ =
-                                                                        socket2::SockRef::from(s)
-                                                                            .set_multicast_hops_v6(
-                                                                                ttl,
-                                                                            );
-                                                                }
-                                                                let _ = s.set_multicast_loop_v6(
-                                                                    mcast.loopback,
-                                                                );
-                                                            }
-                                                        }
-                                                        s.send_to(&datagram.payload, target_addr)
-                                                    }),
+                                                }
                                             };
+
+                                            let socket_res = selected_socket.and_then(|s| {
+                                                if dest.multicast.is_some()
+                                                    || fwd_stream_multicast.is_none()
+                                                {
+                                                    forward_udp_datagram(s, dest, &datagram)
+                                                } else {
+                                                    let mut effective_dest = dest.clone();
+                                                    effective_dest.multicast =
+                                                        fwd_stream_multicast.clone();
+                                                    forward_udp_datagram(
+                                                        s,
+                                                        &effective_dest,
+                                                        &datagram,
+                                                    )
+                                                }
+                                            });
 
                                             match socket_res {
                                                 Ok(sent) => {
@@ -5910,11 +5904,11 @@ impl RelayHealthHandle {
         let mut states: Vec<SequenceState> = self
             .stream_runners
             .iter()
-            .map(|r| r.sequence_tracker.lock().unwrap().snapshot())
+            .map(|r| lock_or_recover(&r.sequence_tracker, "sequence snapshot").snapshot())
             .collect();
         for r in self.stream_runners.iter() {
             if let Some(ref ct) = r.ccsds_tracker {
-                let tracker = ct.lock().unwrap();
+                let tracker = lock_or_recover(ct, "ccsds tracker snapshot");
                 for apid in tracker.tracked_apids() {
                     if let Some(st) = tracker.apid_state(&r.stream_id, apid) {
                         states.push(st);
@@ -5922,7 +5916,7 @@ impl RelayHealthHandle {
                 }
             }
             if let Some(ref mt) = r.mavlink_tracker {
-                let tracker = mt.lock().unwrap();
+                let tracker = lock_or_recover(mt, "mavlink tracker snapshot");
                 for &(sys, comp) in &tracker.tracked_sources() {
                     if let Some(st) = tracker.source_state(&r.stream_id, sys, comp) {
                         states.push(st);
@@ -6492,6 +6486,41 @@ mod tests {
 
         assert_eq!(queue.pop().unwrap().payload, vec![99]);
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn test_bounded_queue_zero_fallback_and_large_capacity() {
+        let queue_zero = BoundedQueue::new(0, DropPolicy::DropOldest);
+        assert_eq!(queue_zero.capacity(), DEFAULT_MAX_QUEUE_SIZE);
+        assert!(queue_zero.is_empty());
+
+        // Huge max_queue_size must not panic on VecDeque pre-allocation overflow / OOM.
+        let mut queue_huge = BoundedQueue::new(usize::MAX, DropPolicy::DropNewest);
+        assert_eq!(queue_huge.capacity(), usize::MAX);
+        let dummy_addr: SocketAddr = "127.0.0.1:1000".parse().unwrap();
+        assert_eq!(
+            queue_huge.push(Datagram {
+                payload: vec![1, 2, 3],
+                source_addr: dummy_addr,
+            }),
+            PushResult::Enqueued
+        );
+        assert_eq!(queue_huge.len(), 1);
+    }
+
+    #[test]
+    fn test_lock_or_recover_from_poisoned_mutex() {
+        let m = Arc::new(Mutex::new(42usize));
+        let m_clone = Arc::clone(&m);
+        let _ = thread::spawn(move || {
+            let mut v = m_clone.lock().unwrap();
+            *v = 99;
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        let recovered = lock_or_recover(&m, "unit test");
+        assert_eq!(*recovered, 99);
     }
 
     #[test]

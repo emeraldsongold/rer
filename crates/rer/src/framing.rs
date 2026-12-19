@@ -35,7 +35,7 @@ use crate::mavlink::{
 /// Encodes a payload into a length-prefixed frame.
 #[must_use]
 pub fn encode_frame(payload: &[u8]) -> Vec<u8> {
-    let len = payload.len() as u32;
+    let len = u32::try_from(payload.len()).expect("frame payload length exceeds u32::MAX");
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&len.to_be_bytes());
     frame.extend_from_slice(payload);
@@ -756,6 +756,12 @@ pub fn read_frame_with_mode<R: Read>(
 
 /// Writes a complete length-prefixed frame to `writer`.
 pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
+    if u32::try_from(payload.len()).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "frame payload length exceeds u32::MAX",
+        ));
+    }
     let frame = encode_frame(payload);
     writer.write_all(&frame)
 }
@@ -1992,5 +1998,116 @@ mod tests {
         write_frame_with_mode(&mut out_mode, FramingMode::Dnp3, &frame)
             .expect("write_frame_with_mode");
         assert_eq!(out_mode, frame);
+    }
+
+    struct ScriptedReader {
+        steps: std::collections::VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                Some(Ok(bytes)) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    if bytes.len() > n {
+                        self.steps.push_front(Ok(bytes[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_exact_interruptible_edge_cases() {
+        let shutdown = AtomicBool::new(false);
+
+        // 1. Shutdown signaled before any byte read returns Ok(false).
+        shutdown.store(true, Ordering::SeqCst);
+        let mut cursor = Cursor::new(vec![1, 2, 3, 4]);
+        let mut buf = [0u8; 4];
+        assert!(!read_exact_interruptible(&mut cursor, &mut buf, &shutdown).unwrap());
+        shutdown.store(false, Ordering::SeqCst);
+
+        // 2. Clean EOF at pos == 0 returns Ok(false).
+        let mut empty = Cursor::new(Vec::<u8>::new());
+        assert!(!read_exact_interruptible(&mut empty, &mut buf, &shutdown).unwrap());
+
+        // 3. Unexpected EOF mid-buffer returns Err(UnexpectedEof).
+        let mut short = Cursor::new(vec![1, 2]);
+        let err = read_exact_interruptible(&mut short, &mut buf, &shutdown).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // 4. Interrupted errors are retried seamlessly and complete the read.
+        let mut reader = ScriptedReader {
+            steps: std::collections::VecDeque::from([
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Ok(vec![10, 20]),
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Ok(vec![30, 40]),
+            ]),
+        };
+        let mut out = [0u8; 4];
+        assert!(read_exact_interruptible(&mut reader, &mut out, &shutdown).unwrap());
+        assert_eq!(out, [10, 20, 30, 40]);
+
+        // 5. WouldBlock/TimedOut at pos == 0 returns timeout error immediately.
+        let mut timeout_reader = ScriptedReader {
+            steps: std::collections::VecDeque::from([Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out",
+            ))]),
+        };
+        let err = read_exact_interruptible(&mut timeout_reader, &mut out, &shutdown).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // 6. Mid-buffer WouldBlock while shutdown is signaled returns TimedOut.
+        let partial_timeout = ScriptedReader {
+            steps: std::collections::VecDeque::from([
+                Ok(vec![1]),
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "would block")),
+            ]),
+        };
+        let shutdown_arc = std::sync::Arc::new(AtomicBool::new(false));
+        let shutdown_clone = std::sync::Arc::clone(&shutdown_arc);
+        struct FlipShutdownReader {
+            inner: ScriptedReader,
+            flag: std::sync::Arc<AtomicBool>,
+            reads: usize,
+        }
+        impl Read for FlipShutdownReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads == 2 {
+                    self.flag.store(true, Ordering::SeqCst);
+                }
+                self.inner.read(buf)
+            }
+        }
+        let mut flip = FlipShutdownReader {
+            inner: partial_timeout,
+            flag: shutdown_clone,
+            reads: 0,
+        };
+        let err = read_exact_interruptible(&mut flip, &mut out, &shutdown_arc).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("shutdown signaled"));
+    }
+
+    #[test]
+    fn test_dnp3_sync_found_within_bound_succeeds() {
+        let frame = crate::dnp3::encode_dnp3_frame(0xC0, 1, 2, &[0xC0, 0x01, 0x02]);
+        let mut stream_data = vec![0xAA; DNP3_MAX_SYNC_SEARCH_BYTES - 16];
+        stream_data.extend_from_slice(&frame);
+
+        let mut cursor = Cursor::new(stream_data);
+        let shutdown = AtomicBool::new(false);
+        let read_back = read_dnp3_frame(&mut cursor, 1024, &shutdown)
+            .expect("should resync within limit")
+            .expect("should return frame");
+        assert_eq!(read_back, frame);
     }
 }
