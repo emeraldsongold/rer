@@ -22,6 +22,8 @@ This document governs autonomous and semi-autonomous implementation agents contr
   - `investigate-only`: Agent may only analyze and report findings.
   - `no-auto`: Reserved for owner-driven manual processes.
 - **Cargo.lock Consistency**: Always maintain and include `Cargo.lock` in pull requests when workspace dependencies or packages change. CI builds with `--locked`.
+- **Dependency Baseline**: Keep `deny.toml` clean (`cargo deny --all-features check advisories bans licenses sources`); use `yaml_serde` (never deprecated `serde_yaml`) for YAML and `rustls` for TLS.
+- **Container & Sandbox Verification**: Antigravity agent sandboxes run in gVisor without a Docker daemon (`dockerd`). Verify pullable GHCR images (`ghcr.io/emeraldsongold/rer:<version>`) via HTTPS OCI manifest/config/layer checks (or run `docker`/Compose checks only when a Docker daemon is available), and never claim `docker run` or Compose tests passed without an active daemon.
 
 ## 3. Quality Standards
 
