@@ -726,6 +726,33 @@ impl TcpDestinationConnection {
     }
 
     fn send(&mut self, payload: &[u8], stats: &StreamStats) -> io::Result<()> {
+        if let Some(ref s) = self.stream {
+            use std::os::unix::io::AsRawFd;
+            let mut buf = [0u8; 1];
+            // SAFETY: s is an open TCP socket and buf is a valid 1-byte buffer.
+            let n = unsafe {
+                libc::recv(
+                    s.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n == 0 {
+                self.stream = None;
+            } else if n < 0 {
+                let err = io::Error::last_os_error();
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::NotConnected
+                ) {
+                    self.stream = None;
+                }
+            }
+        }
+
         if self.stream.is_none() && !self.try_connect(stats) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
