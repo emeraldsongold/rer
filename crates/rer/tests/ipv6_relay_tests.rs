@@ -755,6 +755,10 @@ instances:
     management:
       enabled: true
       endpoint: "[::1]:9090"
+      auth_token: "ipv6-test-token"
+      tls:
+        cert_file: "/etc/rer/certs/server.crt"
+        key_file: "/etc/rer/certs/server.key"
     streams:
       - id: "s-ipv6"
         source:

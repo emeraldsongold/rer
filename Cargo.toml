@@ -21,3 +21,8 @@ serde_path_to_error = "0.1"
 schemars = "0.8"
 libc = "0.2"
 socket2 = "=0.5.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.10", features = ["std"] }
+rustls-native-certs = "0.8"
+subtle = "2.6"
+zeroize = "1.8"

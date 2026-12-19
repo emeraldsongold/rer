@@ -1736,7 +1736,7 @@ impl Config {
                         &mut errors,
                     );
                 }
-                if mgmt.enabled && is_untrusted_remote_endpoint(&mgmt.endpoint) {
+                if mgmt.enabled && is_remote_endpoint(&mgmt.endpoint) {
                     if mgmt
                         .auth_token
                         .as_ref()

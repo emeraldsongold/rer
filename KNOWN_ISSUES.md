@@ -7,7 +7,7 @@ This document tracks known limitations, pending features, and current operationa
 RER **v0.1.1** completes the initial v0.1 roadmap (`RER-F-001` through `RER-F-080`), including:
 - Core UDP/TCP relay engine across all four transport combinations, bounded queues, explicit drop policies, fan-out resilience, logical interfaces, IPv4/IPv6 (including scoped zone identifiers), IPv4/IPv6 multicast, and graceful `SIGINT`/`SIGTERM` shutdown.
 - Zero-dependency in-tree protocol parsers and passive inspectors for **CCSDS**, **BPv7**, **LTP**, **SRT**, **AX.25/KISS**, **MAVLink**, **Modbus**, **DNP3**, **MQTT**, **RTP**, and **QUIC**, plus seven TCP framing modes (`length_prefix`, `ccsds`, `mavlink`, `mqtt`, `kiss`, `modbus_tcp`, `dnp3`).
-- Production/debug/test diagnostic modes with a bounded event ring buffer, sequence continuity tracking, opt-in length-bounded hex/ASCII previews, and versioned JSON management API (`v1`) over UDS or TLS+token remote endpoints.
+- Production/debug/test diagnostic modes with a bounded event ring buffer, sequence continuity tracking, opt-in length-bounded hex/ASCII previews, and versioned JSON management API (`v1`) over UDS or remote endpoints with in-process `rustls` TLS termination, constant-time token verification (`subtle`), and `SecretString` memory zeroization (`zeroize`).
 - Offline PCAP/PCAPNG capture parsing and `rer replay`, deterministic multi-hop simulation, benchmarking, and fault-injection suites (`rer test`).
 - `.deb`, `.rpm`, and `.tar.gz` packaging with systemd unit, non-root distroless Docker/Compose deployments, Kubernetes Helm chart, and legacy OS compatibility evaluation.
 
