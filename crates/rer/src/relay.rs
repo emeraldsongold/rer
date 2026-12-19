@@ -55,6 +55,9 @@ pub const DEFAULT_MAX_PACKET_SIZE: usize = 65535;
 /// Default overload drop policy when not explicitly configured.
 pub const DEFAULT_DROP_POLICY: DropPolicy = DropPolicy::DropOldest;
 
+/// Default maximum number of concurrent inbound TCP client threads in Listen mode.
+pub const DEFAULT_MAX_TCP_CLIENTS: usize = 64;
+
 /// Resolves a network interface name (e.g. "eth0", "lo") to its numeric interface index.
 ///
 /// Returns 0 if the interface name cannot be found or is not valid.
@@ -724,19 +727,29 @@ impl TcpDestinationConnection {
 
     fn send(&mut self, payload: &[u8], stats: &StreamStats) -> io::Result<()> {
         if let Some(ref s) = self.stream {
+            use std::os::unix::io::AsRawFd;
             let mut buf = [0u8; 1];
-            match s.peek(&mut buf) {
-                Ok(0) => {
+            // SAFETY: s is an open TCP socket and buf is a valid 1-byte buffer.
+            let n = unsafe {
+                libc::recv(
+                    s.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n == 0 {
+                self.stream = None;
+            } else if n < 0 {
+                let err = io::Error::last_os_error();
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::NotConnected
+                ) {
                     self.stream = None;
                 }
-                Err(ref e)
-                    if e.kind() == io::ErrorKind::ConnectionReset
-                        || e.kind() == io::ErrorKind::BrokenPipe
-                        || e.kind() == io::ErrorKind::NotConnected =>
-                {
-                    self.stream = None;
-                }
-                _ => {}
             }
         }
 
@@ -747,7 +760,12 @@ impl TcpDestinationConnection {
             ));
         }
 
-        let s = self.stream.as_mut().unwrap();
+        let Some(s) = self.stream.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "tcp destination not connected",
+            ));
+        };
 
         let write_res = match self.framing {
             FramingMode::LengthPrefix => {
@@ -1439,7 +1457,25 @@ pub fn process_rtp_ingress(payload: &[u8], ctx: &RtpIngressContext<'_>) -> Optio
             Some(ExtractedRtp::default())
         }
     } else {
-        let header = header_opt.unwrap();
+        let Some(header) = header_opt else {
+            stats.validation_errors.fetch_add(1, Ordering::Relaxed);
+            stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            stats.drops_validation.fetch_add(1, Ordering::Relaxed);
+            event_buffer.emit(
+                DiagnosticEvent::new(
+                    event_buffer.clock().monotonic_nanos(),
+                    event_buffer.clock().wall_clock_nanos(),
+                    stream_id,
+                    DiagnosticStage::Dropped,
+                    transport,
+                    payload.len() as u64,
+                )
+                .with_source(src_endpoint)
+                .with_destination(primary_dest)
+                .with_reason("internal error: validated RTP header missing"),
+            );
+            return None;
+        };
         let metadata = RtpMetadata::from(&header);
 
         let mut insp = RtpInspection::from_header(&header, status);
@@ -3134,6 +3170,18 @@ fn process_quic_ingress(payload: &[u8], ctx: &QuicIngressContext<'_>) -> Option<
     }
 }
 
+struct ReceiverDoneGuard {
+    flag: Arc<AtomicBool>,
+    condvar: Arc<Condvar>,
+}
+
+impl Drop for ReceiverDoneGuard {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.condvar.notify_all();
+    }
+}
+
 /// Active forwarding runner for a single stream (UDP or TCP).
 pub struct StreamRunner {
     pub stream_id: String,
@@ -3147,6 +3195,8 @@ pub struct StreamRunner {
     pub rtp_tracker: Option<Arc<Mutex<RtpSequenceTracker>>>,
     is_active: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
+    receiver_done: Arc<AtomicBool>,
+    condvar: Arc<Condvar>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -3338,6 +3388,10 @@ impl StreamRunner {
                 let recv_quic_config = stream.quic.clone();
 
                 let recv_handle = thread::spawn(move || {
+                    let _done_guard = ReceiverDoneGuard {
+                        flag: Arc::clone(&recv_done_flag),
+                        condvar: Arc::clone(&recv_condvar),
+                    };
                     let mut buf = vec![0u8; 65536];
 
                     while !recv_shutdown.load(Ordering::Relaxed) {
@@ -3900,11 +3954,46 @@ impl StreamRunner {
                         listener.set_nonblocking(true)?;
 
                         let recv_handle = thread::spawn(move || {
-                            let mut client_threads = Vec::new();
+                            let _done_guard = ReceiverDoneGuard {
+                                flag: Arc::clone(&recv_done_flag),
+                                condvar: Arc::clone(&recv_condvar),
+                            };
+                            let mut client_threads: Vec<JoinHandle<()>> = Vec::new();
+                            let max_tcp_clients = DEFAULT_MAX_TCP_CLIENTS;
 
                             while !recv_shutdown.load(Ordering::Relaxed) {
+                                client_threads.retain(|h| !h.is_finished());
+
                                 match listener.accept() {
                                     Ok((mut client_stream, client_addr)) => {
+                                        client_threads.retain(|h| !h.is_finished());
+                                        if client_threads.len() >= max_tcp_clients {
+                                            recv_stats
+                                                .socket_errors
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            let src_endpoint = client_addr.to_string();
+                                            eprintln!(
+                                                "[stream {}] Rejected TCP client {}: max_tcp_clients ({}) reached",
+                                                recv_stream_id, src_endpoint, max_tcp_clients
+                                            );
+                                            recv_event_buffer.emit(
+                                                DiagnosticEvent::new(
+                                                    recv_event_buffer.clock().monotonic_nanos(),
+                                                    recv_event_buffer.clock().wall_clock_nanos(),
+                                                    &recv_stream_id,
+                                                    DiagnosticStage::Failure,
+                                                    TransportType::Tcp,
+                                                    0,
+                                                )
+                                                .with_source(&src_endpoint)
+                                                .with_reason(format!(
+                                                    "TCP client rejected: max_tcp_clients ({max_tcp_clients}) reached"
+                                                )),
+                                            );
+                                            drop(client_stream);
+                                            continue;
+                                        }
+
                                         let _ = client_stream
                                             .set_read_timeout(Some(Duration::from_millis(100)));
                                         let _ = client_stream.set_nodelay(true);
@@ -4583,6 +4672,10 @@ impl StreamRunner {
                         let conn_modbus_config = modbus_config_for_tcp.clone();
                         let conn_dnp3_config = dnp3_config_for_tcp.clone();
                         let recv_handle = thread::spawn(move || {
+                            let _done_guard = ReceiverDoneGuard {
+                                flag: Arc::clone(&recv_done_flag),
+                                condvar: Arc::clone(&recv_condvar),
+                            };
                             let mut backoff = Duration::from_millis(50);
                             let max_backoff = Duration::from_millis(1000);
 
@@ -5664,6 +5757,8 @@ impl StreamRunner {
             rtp_tracker,
             is_active,
             shutdown_flag,
+            receiver_done,
+            condvar,
             threads: runner_threads,
         })
     }
@@ -5703,12 +5798,14 @@ impl StreamRunner {
     pub fn is_healthy(&self) -> bool {
         !self.shutdown_flag.load(Ordering::Relaxed)
             && self.is_active.load(Ordering::Relaxed)
+            && !self.receiver_done.load(Ordering::Relaxed)
             && self.threads.iter().all(|t| !t.is_finished())
     }
 
     /// Stops forwarding and joins runner threads.
     pub fn stop(self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.condvar.notify_all();
         for handle in self.threads {
             let _ = handle.join();
         }
@@ -5773,6 +5870,7 @@ struct StreamRunnerHandle {
     rtp_tracker: Option<Arc<Mutex<RtpSequenceTracker>>>,
     is_active: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
+    receiver_done: Arc<AtomicBool>,
 }
 
 impl RelayHealthHandle {
@@ -5875,7 +5973,9 @@ impl RelayHealthHandle {
             return true;
         }
         self.stream_runners.iter().all(|r| {
-            r.is_active.load(Ordering::Relaxed) && !r.shutdown_flag.load(Ordering::Relaxed)
+            r.is_active.load(Ordering::Relaxed)
+                && !r.shutdown_flag.load(Ordering::Relaxed)
+                && !r.receiver_done.load(Ordering::Relaxed)
         })
     }
 
@@ -5893,7 +5993,10 @@ impl RelayHealthHandle {
         self.stream_runners
             .iter()
             .map(|r| {
-                let healthy = !shutting_down && r.is_active.load(Ordering::Relaxed);
+                let healthy = !shutting_down
+                    && r.is_active.load(Ordering::Relaxed)
+                    && !r.shutdown_flag.load(Ordering::Relaxed)
+                    && !r.receiver_done.load(Ordering::Relaxed);
                 StreamHealthSnapshot {
                     stream_id: r.stream_id.clone(),
                     is_healthy: healthy,
@@ -6127,6 +6230,7 @@ impl Relay {
                 rtp_tracker: r.rtp_tracker.as_ref().map(Arc::clone),
                 is_active: Arc::clone(&r.is_active),
                 shutdown_flag: Arc::clone(&r.shutdown_flag),
+                receiver_done: Arc::clone(&r.receiver_done),
             })
             .collect();
         RelayHealthHandle {

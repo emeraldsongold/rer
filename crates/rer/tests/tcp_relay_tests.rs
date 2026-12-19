@@ -602,18 +602,34 @@ instances:
         }
     });
 
-    // Rapidly blast 60 large packets (40KB each = 2.4MB) into relay UDP source
-    // Linux loopback TCP buffer is ~200KB, so kernel buffer saturates quickly,
-    // stalling the forwarder and filling the relay's bounded queue of 5.
+    // Rapidly blast large packets (40KB each) into relay UDP source until the
+    // kernel loopback TCP buffer saturates (auto-tuned buffers on Linux can be
+    // several MB), stalling the forwarder and filling the bounded queue of 5.
     let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
     let payload = vec![0x77; 40000];
-    for _i in 0..60 {
-        let _ = sender.send_to(&payload, format!("127.0.0.1:{listen_port}"));
-        thread::sleep(Duration::from_millis(1));
+    let dest = format!("127.0.0.1:{listen_port}");
+    for i in 0..400 {
+        let _ = sender.send_to(&payload, &dest);
+        if i % 10 == 9 {
+            if let Some(s) = relay.stream_stats("s-backpressure") {
+                if s.dropped_packets > 0 && s.backpressure_events > 0 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     // Give relay a moment to process overload
-    thread::sleep(Duration::from_millis(150));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if let Some(s) = relay.stream_stats("s-backpressure") {
+            if s.dropped_packets > 0 && s.backpressure_events > 0 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 
     let stats = relay.stream_stats("s-backpressure").expect("stats");
 
