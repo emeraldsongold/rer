@@ -102,9 +102,13 @@ pub struct InspectArgs {
     #[arg(long)]
     pub endpoint: Option<String>,
 
-    /// Authentication token for management probe
+    /// Authentication token for management probe (prefer RER_AUTH_TOKEN or --auth-token-file)
     #[arg(long)]
     pub auth_token: Option<String>,
+
+    /// Path to file containing the authentication token for management probe
+    #[arg(long, conflicts_with = "auth_token")]
+    pub auth_token_file: Option<PathBuf>,
 
     /// Timeout in seconds to wait for response
     #[arg(long, default_value = "2.0")]
@@ -167,9 +171,13 @@ pub struct StatusArgs {
     #[arg(long)]
     pub endpoint: Option<String>,
 
-    /// Authentication token for management probe
+    /// Authentication token for management probe (prefer RER_AUTH_TOKEN or --auth-token-file)
     #[arg(long)]
     pub auth_token: Option<String>,
+
+    /// Path to file containing the authentication token for management probe
+    #[arg(long, conflicts_with = "auth_token")]
+    pub auth_token_file: Option<PathBuf>,
 
     /// Timeout in seconds to wait for status response
     #[arg(short, long, default_value = "2.0")]
@@ -190,9 +198,13 @@ pub struct DiagnoseArgs {
     #[arg(long)]
     pub endpoint: Option<String>,
 
-    /// Authentication token for management probe
+    /// Authentication token for management probe (prefer RER_AUTH_TOKEN or --auth-token-file)
     #[arg(long)]
     pub auth_token: Option<String>,
+
+    /// Path to file containing the authentication token for management probe
+    #[arg(long, conflicts_with = "auth_token")]
+    pub auth_token_file: Option<PathBuf>,
 
     /// Maximum number of diagnostic events to return (bounded limit, newest last)
     #[arg(short, long)]
@@ -221,9 +233,13 @@ pub struct MetricsArgs {
     #[arg(long)]
     pub endpoint: Option<String>,
 
-    /// Authentication token for management probe
+    /// Authentication token for management probe (prefer RER_AUTH_TOKEN or --auth-token-file)
     #[arg(long)]
     pub auth_token: Option<String>,
+
+    /// Path to file containing the authentication token for management probe
+    #[arg(long, conflicts_with = "auth_token")]
+    pub auth_token_file: Option<PathBuf>,
 
     /// Timeout in seconds to wait for metrics response
     #[arg(short, long, default_value = "2.0")]
@@ -263,9 +279,13 @@ pub struct StreamsArgs {
     #[arg(long)]
     pub endpoint: Option<String>,
 
-    /// Authentication token for management probe
+    /// Authentication token for management probe (prefer RER_AUTH_TOKEN or --auth-token-file)
     #[arg(long)]
     pub auth_token: Option<String>,
+
+    /// Path to file containing the authentication token for management probe
+    #[arg(long, conflicts_with = "auth_token")]
+    pub auth_token_file: Option<PathBuf>,
 
     /// Timeout in seconds to wait for response
     #[arg(long, default_value = "2.0")]
@@ -537,6 +557,37 @@ pub struct ReceiveArgs {
 pub struct PlaceholderArgs {
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
+}
+
+/// Resolves the management authentication token without requiring it on argv.
+///
+/// Precedence:
+/// 1. `--auth-token-file <PATH>` (trimmed, must be non-empty)
+/// 2. `--auth-token <TOKEN>` (explicit CLI flag, kept for backwards compatibility)
+/// 3. `RER_AUTH_TOKEN` environment variable (trimmed, ignored if empty)
+fn resolve_auth_token(
+    auth_token: Option<&str>,
+    auth_token_file: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
+    if let Some(path) = auth_token_file {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read auth token file '{}': {e}", path.display()))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("auth token file '{}' is empty", path.display()));
+        }
+        return Ok(Some(trimmed));
+    }
+    if let Some(tok) = auth_token {
+        return Ok(Some(tok.to_string()));
+    }
+    if let Ok(env_tok) = std::env::var("RER_AUTH_TOKEN") {
+        let trimmed = env_tok.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed));
+        }
+    }
+    Ok(None)
 }
 
 /// Executes the CLI command and returns an ExitCode.
@@ -849,7 +900,16 @@ fn execute_inspect(args: InspectArgs) -> ExitCode {
     });
     let timeout = Duration::from_secs_f64(args.timeout.max(0.1));
 
-    match crate::management::query_inspect(&target, timeout, args.auth_token.as_deref()) {
+    let auth_token =
+        match resolve_auth_token(args.auth_token.as_deref(), args.auth_token_file.as_deref()) {
+            Ok(tok) => tok,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return ExitCode::from(1);
+            }
+        };
+
+    match crate::management::query_inspect(&target, timeout, auth_token.as_deref()) {
         Ok(report) => {
             if is_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -1050,7 +1110,16 @@ fn execute_status(args: StatusArgs) -> ExitCode {
             .unwrap_or_else(|_| args.socket.to_string_lossy().to_string())
     });
 
-    match crate::management::query_status(&target, timeout, args.auth_token.as_deref()) {
+    let auth_token =
+        match resolve_auth_token(args.auth_token.as_deref(), args.auth_token_file.as_deref()) {
+            Ok(tok) => tok,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return ExitCode::from(1);
+            }
+        };
+
+    match crate::management::query_status(&target, timeout, auth_token.as_deref()) {
         Ok(report) => {
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -1119,8 +1188,16 @@ fn execute_diagnose(args: DiagnoseArgs) -> ExitCode {
 
     let is_json = args.json || args.format == OutputFormat::Json;
 
-    match crate::management::query_events(&target, timeout, args.auth_token.as_deref(), args.limit)
-    {
+    let auth_token =
+        match resolve_auth_token(args.auth_token.as_deref(), args.auth_token_file.as_deref()) {
+            Ok(tok) => tok,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return ExitCode::from(1);
+            }
+        };
+
+    match crate::management::query_events(&target, timeout, auth_token.as_deref(), args.limit) {
         Ok(report) => {
             if is_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -1208,7 +1285,16 @@ fn execute_metrics(args: MetricsArgs) -> ExitCode {
 
     let is_json = args.json || args.format == MetricsFormat::Json;
 
-    match crate::management::query_metrics(&target, timeout, args.auth_token.as_deref()) {
+    let auth_token =
+        match resolve_auth_token(args.auth_token.as_deref(), args.auth_token_file.as_deref()) {
+            Ok(tok) => tok,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return ExitCode::from(1);
+            }
+        };
+
+    match crate::management::query_metrics(&target, timeout, auth_token.as_deref()) {
         Ok(report) => {
             if is_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -1630,7 +1716,16 @@ fn execute_streams(args: StreamsArgs) -> ExitCode {
         });
         let timeout = Duration::from_secs_f64(args.timeout.max(0.1));
 
-        match crate::management::query_streams(&target, timeout, args.auth_token.as_deref()) {
+        let auth_token =
+            match resolve_auth_token(args.auth_token.as_deref(), args.auth_token_file.as_deref()) {
+                Ok(tok) => tok,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+
+        match crate::management::query_streams(&target, timeout, auth_token.as_deref()) {
             Ok(report) => {
                 if is_json {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
