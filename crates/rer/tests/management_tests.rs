@@ -1193,3 +1193,328 @@ instances:
     let _ = fs::remove_file(&cert_file);
     let _ = fs::remove_file(&key_file);
 }
+
+#[test]
+fn test_uds_socket_permissions_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sock_path =
+        std::env::temp_dir().join(format!("rer_perms_test_{}.sock", pick_unused_port()));
+    let config = Config::from_yaml_str(
+        r#"
+version: "1"
+instances:
+  - id: "perms-node"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:0"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:0"
+"#,
+    )
+    .expect("parse config");
+    let relay = Relay::start(&config).expect("start relay");
+    let mgmt = ManagementServer::start_local(&sock_path, relay.health_handle(), None)
+        .expect("start local management server");
+
+    let mode = fs::metadata(&sock_path)
+        .expect("stat socket")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "UDS socket must have 0600 permissions");
+
+    mgmt.stop();
+    relay.stop();
+    let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn test_oversized_line_rejection_mgmt_and_metrics() {
+    let sock_path =
+        std::env::temp_dir().join(format!("rer_oversize_test_{}.sock", pick_unused_port()));
+    let config = Config::from_yaml_str(
+        r#"
+version: "1"
+instances:
+  - id: "oversize-node"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:0"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:0"
+"#,
+    )
+    .expect("parse config");
+    let relay = Relay::start(&config).expect("start relay");
+    let mgmt = ManagementServer::start_local(&sock_path, relay.health_handle(), None)
+        .expect("start local mgmt");
+    let metrics =
+        rer::management::MetricsServer::start("127.0.0.1:0", "/metrics", relay.health_handle())
+            .expect("start metrics server");
+    let metrics_addr = metrics.endpoint().to_string();
+
+    thread::sleep(Duration::from_millis(50));
+
+    // ManagementServer: send oversized JSON line
+    let mut stream = UnixStream::connect(&sock_path).expect("connect mgmt");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let big_payload = "x".repeat(rer::management::MAX_MGMT_LINE_BYTES as usize + 128);
+    let _ = writeln!(
+        stream,
+        "{{\"version\":\"v1\",\"action\":\"status\",\"pad\":\"{big_payload}\"}}"
+    );
+    let _ = stream.flush();
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).expect("read mgmt error");
+    let resp: ManagementResponse = serde_json::from_str(&resp_line).expect("parse mgmt response");
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error.unwrap().code, "request_too_large");
+
+    // MetricsServer: send oversized GET line
+    let mut tcp = TcpStream::connect(&metrics_addr).expect("connect metrics");
+    tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let big_path = "a".repeat(rer::management::MAX_MGMT_LINE_BYTES as usize + 128);
+    let _ = write!(tcp, "GET /{big_path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let _ = tcp.flush();
+    let mut http_resp = String::new();
+    let mut http_reader = BufReader::new(tcp);
+    http_reader
+        .read_line(&mut http_resp)
+        .expect("read metrics status line");
+    assert!(
+        http_resp.contains("413 Payload Too Large"),
+        "expected 413 response, got: {http_resp}"
+    );
+
+    metrics.stop();
+    mgmt.stop();
+    relay.stop();
+    let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn test_prometheus_label_escaping_for_stream_id() {
+    let config = Config::from_yaml_str(
+        r#"
+version: "1"
+instances:
+  - id: "esc-node"
+    streams:
+      - id: 'bad"stream\id'
+        source:
+          transport: "udp"
+          address: "127.0.0.1:0"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:0"
+"#,
+    )
+    .expect("parse config");
+    let relay = Relay::start(&config).expect("start relay");
+    let h = relay.health_handle();
+    let snapshots = h.stream_health_snapshots();
+    let agg = rer::management::compute_aggregate_counters(&snapshots);
+    let text = rer::management::generate_prometheus_text(&h, &snapshots, &agg);
+    assert!(
+        text.contains(r#"stream="bad\"stream\\id""#),
+        "expected escaped stream_id in prometheus text, got:\n{text}"
+    );
+    relay.stop();
+}
+
+#[test]
+fn test_management_authz_allowlist_and_mutating_actions() {
+    let config = Config::from_yaml_str(
+        r#"
+version: "1"
+instances:
+  - id: "authz-node"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:0"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:0"
+"#,
+    )
+    .expect("parse config");
+    let relay = Relay::start(&config).expect("start relay");
+    let h = relay.health_handle();
+
+    // inspect_config is removed and rejected by explicit allowlist
+    let req = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "inspect_config".to_string(),
+        auth_token: None,
+        role: None,
+        params: None,
+    };
+    let resp = rer::management::process_management_request(&req, &h, None, false);
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error.unwrap().code, "forbidden");
+
+    // Client-asserted "admin" role cannot bypass missing server auth for mutating op
+    let req = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "set_log_level".to_string(),
+        auth_token: None,
+        role: Some("admin".to_string()),
+        params: Some(serde_json::json!({ "level": "debug" })),
+    };
+    let resp = rer::management::process_management_request(&req, &h, None, false);
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error.unwrap().code, "permission_denied");
+
+    // Unrecognized role is rejected
+    let req = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "status".to_string(),
+        auth_token: None,
+        role: Some("superadmin".to_string()),
+        params: None,
+    };
+    let resp = rer::management::process_management_request(&req, &h, None, false);
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error.unwrap().code, "permission_denied");
+
+    // set_log_level validates parameter and updates state truthfully when authenticated
+    let bad_lvl = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "set_log_level".to_string(),
+        auth_token: Some(SecretString::new("tok")),
+        role: None,
+        params: Some(serde_json::json!({ "level": "verbose" })),
+    };
+    let resp = rer::management::process_management_request(&bad_lvl, &h, Some("tok"), false);
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error.unwrap().code, "invalid_params");
+
+    let good_lvl = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "set_log_level".to_string(),
+        auth_token: Some(SecretString::new("tok")),
+        role: None,
+        params: Some(serde_json::json!({ "level": "debug" })),
+    };
+    let resp = rer::management::process_management_request(&good_lvl, &h, Some("tok"), false);
+    assert_eq!(resp.status, "ok");
+    let data = resp.data.unwrap();
+    assert_eq!(data["current_level"], "debug");
+    assert_eq!(rer::management::current_log_level(), "debug");
+
+    // Reset back to info and verify previous_level is truthfully "debug"
+    let reset_lvl = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "set_log_level".to_string(),
+        auth_token: Some(SecretString::new("tok")),
+        role: None,
+        params: Some(serde_json::json!({ "level": "info" })),
+    };
+    let resp = rer::management::process_management_request(&reset_lvl, &h, Some("tok"), false);
+    assert_eq!(resp.status, "ok");
+    let data = resp.data.unwrap();
+    assert_eq!(data["previous_level"], "debug");
+    assert_eq!(data["current_level"], "info");
+
+    // trigger_test rejects invalid test_id and reports not_implemented truthfully for valid test_id
+    let trig_bad = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "trigger_test".to_string(),
+        auth_token: Some(SecretString::new("tok")),
+        role: None,
+        params: Some(serde_json::json!({ "test_id": "bad id; rm -rf /" })),
+    };
+    let resp = rer::management::process_management_request(&trig_bad, &h, Some("tok"), false);
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error.unwrap().code, "invalid_params");
+
+    let trig_ok = ManagementRequest {
+        version: MGMT_API_VERSION.to_string(),
+        action: "trigger_test".to_string(),
+        auth_token: Some(SecretString::new("tok")),
+        role: None,
+        params: Some(serde_json::json!({ "test_id": "valid-test_1" })),
+    };
+    let resp = rer::management::process_management_request(&trig_ok, &h, Some("tok"), false);
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error.unwrap().code, "not_implemented");
+
+    relay.stop();
+}
+
+#[test]
+fn test_cli_auth_token_env_and_file() {
+    let sock_path = std::env::temp_dir().join(format!("rer_cli_tok_{}.sock", pick_unused_port()));
+    let tok_file = std::env::temp_dir().join(format!("rer_cli_tok_{}.txt", pick_unused_port()));
+    let secret = "file-and-env-secret-token";
+    fs::write(&tok_file, format!("{secret}\n")).expect("write token file");
+
+    let config = Config::from_yaml_str(
+        r#"
+version: "1"
+instances:
+  - id: "cli-tok-node"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:0"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:0"
+"#,
+    )
+    .expect("parse config");
+    let relay = Relay::start(&config).expect("start relay");
+    let mgmt =
+        ManagementServer::start_local(&sock_path, relay.health_handle(), Some(secret.to_string()))
+            .expect("start local mgmt");
+    thread::sleep(Duration::from_millis(50));
+
+    // RER_AUTH_TOKEN env var
+    let out = Command::new(rer_bin())
+        .args(["status", "--socket", sock_path.to_str().unwrap(), "--json"])
+        .env("RER_AUTH_TOKEN", secret)
+        .output()
+        .expect("run rer status with RER_AUTH_TOKEN");
+    assert!(
+        out.status.success(),
+        "rer status with RER_AUTH_TOKEN failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // --auth-token-file flag
+    let out = Command::new(rer_bin())
+        .args([
+            "status",
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--auth-token-file",
+            tok_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rer status with --auth-token-file");
+    assert!(
+        out.status.success(),
+        "rer status with --auth-token-file failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    mgmt.stop();
+    relay.stop();
+    let _ = fs::remove_file(&sock_path);
+    let _ = fs::remove_file(&tok_file);
+}
