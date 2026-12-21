@@ -144,6 +144,21 @@ pub const MAX_TEST_EVENTS: u64 = 1_000_000;
 /// Default maximum events recorded in a test run (10,000 events).
 pub const DEFAULT_TEST_MAX_EVENTS: u64 = 10_000;
 
+/// Maximum allowed YAML configuration file size in bytes (1 MiB).
+pub const MAX_CONFIG_YAML_BYTES: usize = 1024 * 1024;
+
+/// Maximum allowed queue size in packets for `BufferConfig`.
+pub const MAX_BUFFER_QUEUE_SIZE: usize = 1_000_000;
+
+/// Maximum allowed packet size in bytes for `BufferConfig` (16 MiB).
+pub const MAX_BUFFER_PACKET_SIZE: usize = 16 * 1024 * 1024;
+
+/// Maximum allowed preview length in bytes for sequence and inspection previews (64 KiB).
+pub const MAX_PREVIEW_BYTES: usize = 65_536;
+
+/// Maximum allowed protocol inspection depth in bytes (1 MiB).
+pub const MAX_INSPECT_BYTES: usize = 1024 * 1024;
+
 /// Test mode configuration parameters (SPEC §10).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -1631,11 +1646,70 @@ pub struct ValidationReport {
 }
 
 impl Config {
+    /// Reads a YAML configuration file while enforcing `MAX_CONFIG_YAML_BYTES`.
+    pub fn load_yaml_file(path: &std::path::Path) -> Result<String, ValidationError> {
+        use std::io::Read;
+
+        let file = std::fs::File::open(path).map_err(|err| ValidationError {
+            path: "file".to_string(),
+            reason: format!("failed to read '{}': {}", path.display(), err),
+        })?;
+
+        if let Ok(meta) = file.metadata() {
+            if meta.len() > MAX_CONFIG_YAML_BYTES as u64 {
+                return Err(ValidationError {
+                    path: "file".to_string(),
+                    reason: format!(
+                        "configuration file '{}' size ({} bytes) exceeds maximum allowed size ({} bytes)",
+                        path.display(),
+                        meta.len(),
+                        MAX_CONFIG_YAML_BYTES
+                    ),
+                });
+            }
+        }
+
+        let mut buf = Vec::new();
+        file.take((MAX_CONFIG_YAML_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| ValidationError {
+                path: "file".to_string(),
+                reason: format!("failed to read '{}': {}", path.display(), err),
+            })?;
+
+        if buf.len() > MAX_CONFIG_YAML_BYTES {
+            return Err(ValidationError {
+                path: "file".to_string(),
+                reason: format!(
+                    "configuration file '{}' exceeds maximum allowed size ({} bytes)",
+                    path.display(),
+                    MAX_CONFIG_YAML_BYTES
+                ),
+            });
+        }
+
+        String::from_utf8(buf).map_err(|err| ValidationError {
+            path: "file".to_string(),
+            reason: format!("failed to read '{}' as UTF-8: {}", path.display(), err),
+        })
+    }
+
     /// Parses and deserializes configuration from a YAML string.
     ///
     /// Unknown fields are rejected and reported with their path and reason.
     pub fn from_yaml_str(yaml_str: &str) -> Result<Self, Vec<ValidationError>> {
-        let deserializer = serde_yaml::Deserializer::from_str(yaml_str);
+        if yaml_str.len() > MAX_CONFIG_YAML_BYTES {
+            return Err(vec![ValidationError {
+                path: "file".to_string(),
+                reason: format!(
+                    "configuration YAML size ({} bytes) exceeds maximum allowed size ({} bytes)",
+                    yaml_str.len(),
+                    MAX_CONFIG_YAML_BYTES
+                ),
+            }]);
+        }
+
+        let deserializer = yaml_serde::Deserializer::from_str(yaml_str);
         match serde_path_to_error::deserialize::<_, Self>(deserializer) {
             Ok(config) => Ok(config),
             Err(err) => {
@@ -1780,11 +1854,42 @@ impl Config {
             // Check metrics configuration
             if let Some(metrics) = &inst.metrics {
                 let metrics_prefix = format!("{}.metrics", inst_prefix);
-                if metrics.enabled && metrics.endpoint.trim().is_empty() {
-                    errors.push(ValidationError {
-                        path: format!("{}.endpoint", metrics_prefix),
-                        reason: "metrics endpoint must not be empty when enabled".to_string(),
-                    });
+                if metrics.enabled {
+                    if metrics.endpoint.trim().is_empty() {
+                        errors.push(ValidationError {
+                            path: format!("{}.endpoint", metrics_prefix),
+                            reason: "metrics endpoint must not be empty when enabled".to_string(),
+                        });
+                    } else {
+                        validate_endpoint_address(
+                            &metrics.endpoint,
+                            &format!("{}.endpoint", metrics_prefix),
+                            &mut errors,
+                        );
+                    }
+                    let path_trimmed = metrics.path.trim();
+                    if path_trimmed.is_empty() {
+                        errors.push(ValidationError {
+                            path: format!("{}.path", metrics_prefix),
+                            reason: "metrics path must not be empty when enabled".to_string(),
+                        });
+                    } else if !path_trimmed.starts_with('/') {
+                        errors.push(ValidationError {
+                            path: format!("{}.path", metrics_prefix),
+                            reason: format!("metrics path '{}' must start with '/'", metrics.path),
+                        });
+                    } else if path_trimmed
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        errors.push(ValidationError {
+                            path: format!("{}.path", metrics_prefix),
+                            reason: format!(
+                                "metrics path '{}' must not contain whitespace or control characters",
+                                metrics.path
+                            ),
+                        });
+                    }
                 }
             }
 
@@ -1793,43 +1898,48 @@ impl Config {
                 validate_buffer(buf, &format!("{}.buffer", inst_prefix), &mut errors);
             }
 
-            // Check test mode bounds
-            if inst.mode == OperationalMode::Test {
-                if let Some(dur) = inst.resolved_expiry_seconds() {
-                    if dur > MAX_TEST_DURATION_SECONDS {
-                        errors.push(ValidationError {
-                            path: format!("{}.test_mode.expiry_seconds", inst_prefix),
-                            reason: format!(
-                                "configured test mode duration ({}s) exceeds maximum allowed duration ({}s)",
-                                dur, MAX_TEST_DURATION_SECONDS
-                            ),
-                        });
-                    }
-                    if dur == 0 {
-                        errors.push(ValidationError {
-                            path: format!("{}.test_mode.expiry_seconds", inst_prefix),
-                            reason: "configured test mode duration must be greater than 0"
-                                .to_string(),
-                        });
-                    }
+            // Check test mode bounds and invariants whenever configured
+            if let Some(dur) = inst.resolved_expiry_seconds() {
+                if dur > MAX_TEST_DURATION_SECONDS {
+                    errors.push(ValidationError {
+                        path: format!("{}.test_mode.expiry_seconds", inst_prefix),
+                        reason: format!(
+                            "configured test mode duration ({}s) exceeds maximum allowed duration ({}s)",
+                            dur, MAX_TEST_DURATION_SECONDS
+                        ),
+                    });
                 }
-                if let Some(evs) = inst.resolved_max_events() {
-                    if evs > MAX_TEST_EVENTS {
-                        errors.push(ValidationError {
-                            path: format!("{}.test_mode.max_events", inst_prefix),
-                            reason: format!(
-                                "configured test mode max_events ({}) exceeds maximum allowed ({})",
-                                evs, MAX_TEST_EVENTS
-                            ),
-                        });
-                    }
-                    if evs == 0 {
-                        errors.push(ValidationError {
-                            path: format!("{}.test_mode.max_events", inst_prefix),
-                            reason: "configured test mode max_events must be greater than 0"
-                                .to_string(),
-                        });
-                    }
+                if dur == 0 {
+                    errors.push(ValidationError {
+                        path: format!("{}.test_mode.expiry_seconds", inst_prefix),
+                        reason: "configured test mode duration must be greater than 0".to_string(),
+                    });
+                }
+            }
+            if let Some(evs) = inst.resolved_max_events() {
+                if evs > MAX_TEST_EVENTS {
+                    errors.push(ValidationError {
+                        path: format!("{}.test_mode.max_events", inst_prefix),
+                        reason: format!(
+                            "configured test mode max_events ({}) exceeds maximum allowed ({})",
+                            evs, MAX_TEST_EVENTS
+                        ),
+                    });
+                }
+                if evs == 0 {
+                    errors.push(ValidationError {
+                        path: format!("{}.test_mode.max_events", inst_prefix),
+                        reason: "configured test mode max_events must be greater than 0"
+                            .to_string(),
+                    });
+                }
+            }
+            if let Some(corr) = inst.resolved_correlation_id() {
+                if corr.trim().is_empty() {
+                    errors.push(ValidationError {
+                        path: format!("{}.test_mode.correlation_id", inst_prefix),
+                        reason: "configured test mode correlation_id must not be empty".to_string(),
+                    });
                 }
             }
 
@@ -1845,17 +1955,20 @@ impl Config {
                         reason: "stream id must not be empty".to_string(),
                     });
                 } else {
-                    if !inst_stream_ids.insert(stream.id.clone()) {
+                    let inserted_in_instance = inst_stream_ids.insert(stream.id.clone());
+                    if !inserted_in_instance {
                         errors.push(ValidationError {
                             path: format!("{}.id", stream_prefix),
                             reason: format!("duplicate stream identity '{}'", stream.id),
                         });
-                    }
-                    if !global_stream_ids.insert(stream.id.clone()) {
-                        // Check if duplicate across instances
-                        if inst_stream_ids.contains(&stream.id) && inst_stream_ids.len() == 1 {
-                            // Only report once per instance
-                        }
+                    } else if !global_stream_ids.insert(stream.id.clone()) {
+                        errors.push(ValidationError {
+                            path: format!("{}.id", stream_prefix),
+                            reason: format!(
+                                "duplicate stream identity '{}' across instances",
+                                stream.id
+                            ),
+                        });
                     }
                 }
 
@@ -1938,6 +2051,13 @@ impl Config {
                                 path: format!("{}.sequence.max_preview_bytes", stream_prefix),
                                 reason: "max_preview_bytes must be greater than 0".to_string(),
                             });
+                        } else if max_bytes > MAX_PREVIEW_BYTES {
+                            errors.push(ValidationError {
+                                path: format!("{}.sequence.max_preview_bytes", stream_prefix),
+                                reason: format!(
+                                    "max_preview_bytes ({max_bytes}) exceeds maximum allowed ({MAX_PREVIEW_BYTES})"
+                                ),
+                            });
                         }
                     }
                 }
@@ -1949,12 +2069,28 @@ impl Config {
                             path: format!("{}.inspection.max_preview_bytes", stream_prefix),
                             reason: "max_preview_bytes must be greater than 0".to_string(),
                         });
+                    } else if insp.max_preview_bytes > MAX_PREVIEW_BYTES {
+                        errors.push(ValidationError {
+                            path: format!("{}.inspection.max_preview_bytes", stream_prefix),
+                            reason: format!(
+                                "max_preview_bytes ({}) exceeds maximum allowed ({MAX_PREVIEW_BYTES})",
+                                insp.max_preview_bytes
+                            ),
+                        });
                     }
                     if let Some(ref bpv7) = insp.bpv7 {
                         if bpv7.max_inspect_bytes == 0 {
                             errors.push(ValidationError {
                                 path: format!("{}.inspection.bpv7.max_inspect_bytes", stream_prefix),
                                 reason: "invalid inspection size limit: max_inspect_bytes must be greater than 0".to_string(),
+                            });
+                        } else if bpv7.max_inspect_bytes > MAX_INSPECT_BYTES {
+                            errors.push(ValidationError {
+                                path: format!("{}.inspection.bpv7.max_inspect_bytes", stream_prefix),
+                                reason: format!(
+                                    "invalid inspection size limit: max_inspect_bytes ({}) exceeds maximum allowed ({MAX_INSPECT_BYTES})",
+                                    bpv7.max_inspect_bytes
+                                ),
                             });
                         }
                     }
@@ -1964,6 +2100,14 @@ impl Config {
                                 path: format!("{}.inspection.ltp.max_inspect_bytes", stream_prefix),
                                 reason: "invalid inspection size limit: max_inspect_bytes must be greater than 0".to_string(),
                             });
+                        } else if ltp.max_inspect_bytes > MAX_INSPECT_BYTES {
+                            errors.push(ValidationError {
+                                path: format!("{}.inspection.ltp.max_inspect_bytes", stream_prefix),
+                                reason: format!(
+                                    "invalid inspection size limit: max_inspect_bytes ({}) exceeds maximum allowed ({MAX_INSPECT_BYTES})",
+                                    ltp.max_inspect_bytes
+                                ),
+                            });
                         }
                     }
                     if let Some(ref srt) = insp.srt {
@@ -1971,6 +2115,14 @@ impl Config {
                             errors.push(ValidationError {
                                 path: format!("{}.inspection.srt.max_inspect_bytes", stream_prefix),
                                 reason: "invalid inspection size limit: max_inspect_bytes must be greater than 0".to_string(),
+                            });
+                        } else if srt.max_inspect_bytes > MAX_INSPECT_BYTES {
+                            errors.push(ValidationError {
+                                path: format!("{}.inspection.srt.max_inspect_bytes", stream_prefix),
+                                reason: format!(
+                                    "invalid inspection size limit: max_inspect_bytes ({}) exceeds maximum allowed ({MAX_INSPECT_BYTES})",
+                                    srt.max_inspect_bytes
+                                ),
                             });
                         }
                     }
@@ -2134,6 +2286,15 @@ impl Config {
                             path: format!("{}.modbus.max_frame_size", stream_prefix),
                             reason: "max_frame_size must be greater than 0".to_string(),
                         });
+                    } else if modbus.max_frame_size > crate::modbus::MODBUS_MAX_FRAME_LEN {
+                        errors.push(ValidationError {
+                            path: format!("{}.modbus.max_frame_size", stream_prefix),
+                            reason: format!(
+                                "max_frame_size {} exceeds maximum allowed Modbus frame size {}",
+                                modbus.max_frame_size,
+                                crate::modbus::MODBUS_MAX_FRAME_LEN
+                            ),
+                        });
                     }
                     if let Some(ref fcs) = modbus.filter_function_codes {
                         for &fc in fcs {
@@ -2155,6 +2316,15 @@ impl Config {
                         errors.push(ValidationError {
                             path: format!("{}.dnp3.max_frame_size", stream_prefix),
                             reason: "max_frame_size must be greater than 0".to_string(),
+                        });
+                    } else if dnp3.max_frame_size > crate::dnp3::DNP3_MAX_FRAME_LEN {
+                        errors.push(ValidationError {
+                            path: format!("{}.dnp3.max_frame_size", stream_prefix),
+                            reason: format!(
+                                "max_frame_size {} exceeds maximum allowed DNP3 frame size {}",
+                                dnp3.max_frame_size,
+                                crate::dnp3::DNP3_MAX_FRAME_LEN
+                            ),
                         });
                     }
                 }
@@ -2250,8 +2420,42 @@ impl Config {
                     }
                 }
 
+                // Validate stream-level framing invariant
+                if stream.framing.is_some() {
+                    let has_tcp_endpoint = stream.source.transport == TransportType::Tcp
+                        || stream
+                            .destination
+                            .as_ref()
+                            .is_some_and(|d| d.transport == TransportType::Tcp)
+                        || stream
+                            .destinations
+                            .as_ref()
+                            .is_some_and(|ds| ds.iter().any(|d| d.transport == TransportType::Tcp));
+                    if !has_tcp_endpoint {
+                        errors.push(ValidationError {
+                            path: format!("{}.framing", stream_prefix),
+                            reason: "framing configuration requires at least one TCP endpoint on the stream".to_string(),
+                        });
+                    }
+                }
+
                 // Validate multicast configuration
                 if let Some(ref mc) = stream.multicast {
+                    let has_udp_endpoint = stream.source.transport == TransportType::Udp
+                        || stream
+                            .destination
+                            .as_ref()
+                            .is_some_and(|d| d.transport == TransportType::Udp)
+                        || stream
+                            .destinations
+                            .as_ref()
+                            .is_some_and(|ds| ds.iter().any(|d| d.transport == TransportType::Udp));
+                    if !has_udp_endpoint {
+                        errors.push(ValidationError {
+                            path: format!("{}.multicast", stream_prefix),
+                            reason: "multicast configuration is not supported over TCP: rejecting multicast over TCP".to_string(),
+                        });
+                    }
                     validate_multicast(mc, &format!("{}.multicast", stream_prefix), &mut errors);
                 }
             }
@@ -2349,8 +2553,8 @@ impl Config {
     }
 
     /// Serializes effective configuration as YAML.
-    pub fn to_effective_yaml(&self) -> Result<String, serde_yaml::Error> {
-        serde_yaml::to_string(&self.to_effective())
+    pub fn to_effective_yaml(&self) -> Result<String, yaml_serde::Error> {
+        yaml_serde::to_string(&self.to_effective())
     }
 
     /// Serializes effective configuration as JSON.
@@ -2366,6 +2570,13 @@ fn validate_buffer(buf: &BufferConfig, path: &str, errors: &mut Vec<ValidationEr
                 path: format!("{}.max_queue_size", path),
                 reason: "max_queue_size must be greater than 0".to_string(),
             });
+        } else if q > MAX_BUFFER_QUEUE_SIZE {
+            errors.push(ValidationError {
+                path: format!("{}.max_queue_size", path),
+                reason: format!(
+                    "max_queue_size ({q}) exceeds maximum allowed ({MAX_BUFFER_QUEUE_SIZE})"
+                ),
+            });
         }
     }
     if let Some(p) = buf.max_packet_size {
@@ -2373,6 +2584,13 @@ fn validate_buffer(buf: &BufferConfig, path: &str, errors: &mut Vec<ValidationEr
             errors.push(ValidationError {
                 path: format!("{}.max_packet_size", path),
                 reason: "max_packet_size must be greater than 0".to_string(),
+            });
+        } else if p > MAX_BUFFER_PACKET_SIZE {
+            errors.push(ValidationError {
+                path: format!("{}.max_packet_size", path),
+                reason: format!(
+                    "max_packet_size ({p}) exceeds maximum allowed ({MAX_BUFFER_PACKET_SIZE})"
+                ),
             });
         }
     }
@@ -2404,6 +2622,23 @@ pub fn endpoint_ip_is_multicast(addr_str: &str) -> bool {
 
 /// Validates multicast configuration settings offline and deterministically.
 pub fn validate_multicast(mc: &MulticastConfig, path: &str, errors: &mut Vec<ValidationError>) {
+    if let Some(ref iface) = mc.interface {
+        let trimmed = iface.trim();
+        if trimmed.is_empty() {
+            errors.push(ValidationError {
+                path: format!("{}.interface", path),
+                reason: "multicast interface must not be empty".to_string(),
+            });
+        } else if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            errors.push(ValidationError {
+                path: format!("{}.interface", path),
+                reason: format!(
+                    "invalid multicast interface '{}': must not contain whitespace or control characters",
+                    iface
+                ),
+            });
+        }
+    }
     if let Some(ttl) = mc.ttl {
         if ttl == 0 || ttl > 255 {
             errors.push(ValidationError {
@@ -2435,6 +2670,14 @@ fn validate_endpoint(
         errors.push(ValidationError {
             path: format!("{}.mode", path),
             reason: "conflicting settings: UDP source cannot be in 'connect' mode".to_string(),
+        });
+    }
+
+    // Framing is only supported for TCP endpoints
+    if ep.transport == TransportType::Udp && ep.framing.is_some() {
+        errors.push(ValidationError {
+            path: format!("{}.framing", path),
+            reason: "framing configuration is only supported for TCP endpoints".to_string(),
         });
     }
 
@@ -3804,5 +4047,176 @@ instances:
             .find(|e| e.path.ends_with(".quic"))
             .expect("expected validation error requiring UDP transport");
         assert!(err.reason.contains("UDP"));
+    }
+
+    #[test]
+    fn test_from_yaml_str_rejects_oversized_yaml() {
+        let oversized = "a".repeat(MAX_CONFIG_YAML_BYTES + 1);
+        let errs = Config::from_yaml_str(&oversized).expect_err("oversized yaml must fail");
+        assert!(errs
+            .iter()
+            .any(|e| e.path == "file" && e.reason.contains("exceeds maximum allowed size")));
+    }
+
+    #[test]
+    fn test_global_stream_ids_duplicate_across_instances_rejected() {
+        let yaml = r#"
+version: "1"
+instances:
+  - id: "inst-a"
+    streams:
+      - id: "shared-stream"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:5000"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:5001"
+  - id: "inst-b"
+    streams:
+      - id: "shared-stream"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:5002"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:5003"
+"#;
+        let config = Config::from_yaml_str(yaml).expect("parse yaml");
+        let errors = config.validate();
+        assert!(errors.iter().any(
+            |e| e.path == "instances[1].streams[0].id" && e.reason.contains("across instances")
+        ));
+    }
+
+    #[test]
+    fn test_metrics_config_validates_endpoint_and_path() {
+        let yaml = r#"
+version: "1"
+instances:
+  - id: "i1"
+    metrics:
+      enabled: true
+      endpoint: "not-a-valid-endpoint"
+      path: "metrics"
+    streams:
+      - id: "s1"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:5000"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:5001"
+"#;
+        let config = Config::from_yaml_str(yaml).expect("parse yaml");
+        let errors = config.validate();
+        assert!(errors.iter().any(|e| e.path.ends_with(".metrics.endpoint")));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.path.ends_with(".metrics.path")
+                    && e.reason.contains("must start with '/'"))
+        );
+    }
+
+    #[test]
+    fn test_upper_bounds_and_invariants_enforced() {
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "i1"
+    mode: "production"
+    test_mode:
+      correlation_id: "   "
+      expiry_seconds: 0
+      max_events: {}
+    buffer:
+      max_queue_size: {}
+      max_packet_size: {}
+    streams:
+      - id: "s1"
+        framing: "ccsds"
+        multicast:
+          interface: "   "
+        source:
+          transport: "udp"
+          address: "127.0.0.1:5000"
+          framing: "length_prefix"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:5001"
+        sequence:
+          max_preview_bytes: {}
+        inspection:
+          max_preview_bytes: {}
+          bpv7:
+            max_inspect_bytes: {}
+        modbus:
+          max_frame_size: {}
+        dnp3:
+          max_frame_size: {}
+      - id: "s2"
+        multicast: true
+        source:
+          transport: "tcp"
+          address: "127.0.0.1:5010"
+        destination:
+          transport: "tcp"
+          address: "127.0.0.1:5011"
+"#,
+            MAX_TEST_EVENTS + 1,
+            MAX_BUFFER_QUEUE_SIZE + 1,
+            MAX_BUFFER_PACKET_SIZE + 1,
+            MAX_PREVIEW_BYTES + 1,
+            MAX_PREVIEW_BYTES + 1,
+            MAX_INSPECT_BYTES + 1,
+            crate::modbus::MODBUS_MAX_FRAME_LEN + 1,
+            crate::dnp3::DNP3_MAX_FRAME_LEN + 1,
+        );
+        let config = Config::from_yaml_str(&yaml).expect("parse yaml");
+        let errors = config.validate();
+        assert!(errors
+            .iter()
+            .any(|e| e.path.ends_with(".test_mode.correlation_id")));
+        assert!(errors
+            .iter()
+            .any(|e| e.path.ends_with(".test_mode.expiry_seconds")));
+        assert!(errors
+            .iter()
+            .any(|e| e.path.ends_with(".test_mode.max_events")));
+        assert!(errors
+            .iter()
+            .any(|e| e.path.ends_with(".buffer.max_queue_size")));
+        assert!(errors
+            .iter()
+            .any(|e| e.path.ends_with(".buffer.max_packet_size")));
+        assert!(errors
+            .iter()
+            .any(|e| e.path.ends_with(".sequence.max_preview_bytes")));
+        assert!(errors
+            .iter()
+            .any(|e| e.path.ends_with(".inspection.max_preview_bytes")));
+        assert!(errors
+            .iter()
+            .any(|e| e.path.ends_with(".inspection.bpv7.max_inspect_bytes")));
+        assert!(errors
+            .iter()
+            .any(|e| e.path.ends_with(".modbus.max_frame_size")));
+        assert!(errors
+            .iter()
+            .any(|e| e.path.ends_with(".dnp3.max_frame_size")));
+        assert!(errors
+            .iter()
+            .any(|e| e.path == "instances[0].streams[0].framing"));
+        assert!(errors
+            .iter()
+            .any(|e| e.path == "instances[0].streams[0].source.framing"));
+        assert!(errors
+            .iter()
+            .any(|e| e.path == "instances[0].streams[0].multicast.interface"));
+        assert!(errors
+            .iter()
+            .any(|e| e.path == "instances[0].streams[1].multicast"));
     }
 }

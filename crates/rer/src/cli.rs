@@ -138,8 +138,8 @@ pub struct RunArgs {
     pub config: Option<PathBuf>,
 
     /// Path to Unix domain socket for health and status checks
-    #[arg(long, default_value = "/tmp/relay_health.sock")]
-    pub health_socket: PathBuf,
+    #[arg(long)]
+    pub health_socket: Option<PathBuf>,
 
     /// Optional metrics endpoint address (e.g. "127.0.0.1:9100")
     #[arg(long)]
@@ -149,8 +149,8 @@ pub struct RunArgs {
 #[derive(Args, Debug, Clone)]
 pub struct HealthArgs {
     /// Path to Unix domain socket for health probe
-    #[arg(long, default_value = "/tmp/relay_health.sock")]
-    pub socket: PathBuf,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
 
     /// Timeout in seconds to wait for health response
     #[arg(short, long, default_value = "2.0")]
@@ -164,8 +164,8 @@ pub struct HealthArgs {
 #[derive(Args, Debug, Clone)]
 pub struct StatusArgs {
     /// Path to Unix domain socket for status probe
-    #[arg(long, default_value = "/tmp/relay_health.sock")]
-    pub socket: PathBuf,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
 
     /// Remote management endpoint for status probe (e.g. 127.0.0.1:9443)
     #[arg(long)]
@@ -226,8 +226,8 @@ pub struct DiagnoseArgs {
 #[derive(Args, Debug, Clone)]
 pub struct MetricsArgs {
     /// Path to Unix domain socket for metrics probe
-    #[arg(long, default_value = "/tmp/relay_health.sock")]
-    pub socket: PathBuf,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
 
     /// Remote management endpoint for metrics probe (e.g. 127.0.0.1:9443)
     #[arg(long)]
@@ -629,6 +629,74 @@ pub fn execute(cli: Cli) -> ExitCode {
     }
 }
 
+const DEFAULT_HEALTH_SOCKET: &str = "/tmp/relay_health.sock";
+
+fn resolve_socket_path(cli_socket: Option<PathBuf>, env_vars: &[&str]) -> PathBuf {
+    if let Some(p) = cli_socket {
+        return p;
+    }
+    for var in env_vars {
+        if let Ok(val) = std::env::var(var) {
+            if !val.trim().is_empty() {
+                return PathBuf::from(val);
+            }
+        }
+    }
+    PathBuf::from(DEFAULT_HEALTH_SOCKET)
+}
+
+fn resolve_mgmt_target(
+    endpoint: Option<String>,
+    cli_socket: Option<PathBuf>,
+    env_vars: &[&str],
+) -> String {
+    if let Some(ep) = endpoint {
+        return ep;
+    }
+    resolve_socket_path(cli_socket, env_vars)
+        .to_string_lossy()
+        .to_string()
+}
+
+fn print_json_pretty<T: serde::Serialize>(value: &T) -> bool {
+    match serde_json::to_string_pretty(value) {
+        Ok(json) => {
+            println!("{json}");
+            true
+        }
+        Err(err) => {
+            eprintln!("Error: failed to serialize JSON output: {err}");
+            false
+        }
+    }
+}
+
+fn emit_json_error(message: &str) {
+    let payload = serde_json::json!({ "error": message });
+    let _ = print_json_pretty(&payload);
+}
+
+fn emit_error(is_json: bool, message: &str) {
+    if is_json {
+        emit_json_error(message);
+    } else {
+        eprintln!("Error: {message}");
+    }
+}
+
+fn print_effective_yaml(config: &Config) -> bool {
+    match config.to_effective_yaml() {
+        Ok(yaml) => {
+            println!("{yaml}");
+            true
+        }
+        Err(err) => {
+            eprintln!("Error: failed to serialize effective configuration as YAML: {err}");
+            false
+        }
+    }
+}
+
 fn execute_validate(args: ValidateArgs) -> ExitCode {
     let is_json = args.json || args.format == OutputFormat::Json;
 
@@ -647,7 +715,7 @@ fn execute_validate(args: ValidateArgs) -> ExitCode {
                     errors: vec![error],
                     effective_config: None,
                 };
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json_pretty(&report);
             } else {
                 eprintln!("Error: {}", error.reason);
             }
@@ -655,20 +723,16 @@ fn execute_validate(args: ValidateArgs) -> ExitCode {
         }
     };
 
-    let content = match fs::read_to_string(&target_path) {
+    let content = match Config::load_yaml_file(&target_path) {
         Ok(c) => c,
-        Err(err) => {
-            let error = ValidationError {
-                path: "file".to_string(),
-                reason: format!("failed to read '{}': {}", target_path.display(), err),
-            };
+        Err(error) => {
             if is_json {
                 let report = ValidationReport {
                     valid: false,
                     errors: vec![error],
                     effective_config: None,
                 };
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                print_json_pretty(&report);
             } else {
                 eprintln!("Error: {}", error.reason);
             }
@@ -701,7 +765,9 @@ fn execute_validate(args: ValidateArgs) -> ExitCode {
             errors,
             effective_config,
         };
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        if !print_json_pretty(&report) {
+            return ExitCode::from(1);
+        }
     } else if is_valid {
         let total_streams: usize = config
             .as_ref()
@@ -729,7 +795,9 @@ fn execute_validate(args: ValidateArgs) -> ExitCode {
         );
         if let Some(eff) = effective_config {
             println!("--- Effective Configuration (secrets redacted) ---");
-            println!("{}", eff.to_effective_yaml().unwrap());
+            if !print_effective_yaml(&eff) {
+                return ExitCode::from(1);
+            }
         }
     } else {
         eprintln!(
@@ -811,19 +879,10 @@ fn execute_inspect(args: InspectArgs) -> ExitCode {
 
     // If a configuration file is explicitly provided
     if let Some(target_path) = args.file.as_ref().or(args.config.as_ref()) {
-        let content = match fs::read_to_string(target_path) {
+        let content = match Config::load_yaml_file(target_path) {
             Ok(c) => c,
             Err(err) => {
-                if is_json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "error": format!("Error reading '{}': {}", target_path.display(), err)
-                        })
-                    );
-                } else {
-                    eprintln!("Error reading '{}': {}", target_path.display(), err);
-                }
+                emit_error(is_json, &err.reason);
                 return ExitCode::from(1);
             }
         };
@@ -832,13 +891,10 @@ fn execute_inspect(args: InspectArgs) -> ExitCode {
             Ok(cfg) => cfg,
             Err(errs) => {
                 if is_json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "error": "Cannot inspect invalid configuration (parse failed)",
-                            "details": errs.iter().map(|e| e.to_string()).collect::<Vec<_>>()
-                        })
-                    );
+                    print_json_pretty(&serde_json::json!({
+                        "error": "Cannot inspect invalid configuration (parse failed)",
+                        "details": errs.iter().map(|e| e.to_string()).collect::<Vec<_>>()
+                    }));
                 } else {
                     eprintln!("Cannot inspect invalid configuration (parse failed):");
                     for err in errs {
@@ -852,13 +908,10 @@ fn execute_inspect(args: InspectArgs) -> ExitCode {
         let semantic_errors = config.validate();
         if !semantic_errors.is_empty() {
             if is_json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "error": "Cannot inspect invalid configuration (validation failed)",
-                        "details": semantic_errors.iter().map(|e| e.to_string()).collect::<Vec<_>>()
-                    })
-                );
+                print_json_pretty(&serde_json::json!({
+                    "error": "Cannot inspect invalid configuration (validation failed)",
+                    "details": semantic_errors.iter().map(|e| e.to_string()).collect::<Vec<_>>()
+                }));
             } else {
                 eprintln!("Cannot inspect invalid configuration (validation failed):");
                 for err in semantic_errors {
@@ -874,8 +927,11 @@ fn execute_inspect(args: InspectArgs) -> ExitCode {
             || (args.format.is_none() && !args.json)
         {
             let effective = config.to_effective();
-            println!("{}", effective.to_effective_yaml().unwrap());
-            return ExitCode::SUCCESS;
+            return if print_effective_yaml(&effective) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            };
         }
 
         // Otherwise generate per-stream sequence and inspection report
@@ -893,7 +949,9 @@ fn execute_inspect(args: InspectArgs) -> ExitCode {
         let report = crate::management::InspectReport { streams: states };
 
         if is_json {
-            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if !print_json_pretty(&report) {
+                return ExitCode::from(1);
+            }
         } else {
             print_inspect_report_text(&report);
         }
@@ -901,19 +959,18 @@ fn execute_inspect(args: InspectArgs) -> ExitCode {
     }
 
     // Query running instance via management socket or endpoint
-    let target = args.endpoint.unwrap_or_else(|| {
-        args.socket
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| std::env::var("RER_MGMT_SOCKET").ok())
-            .unwrap_or_else(|| "/tmp/relay_health.sock".to_string())
-    });
+    let target = resolve_mgmt_target(
+        args.endpoint,
+        args.socket,
+        &["RER_MGMT_SOCKET", "RER_HEALTH_SOCKET"],
+    );
     let timeout = Duration::from_secs_f64(args.timeout.max(0.1));
 
     let auth_token =
         match resolve_auth_token(args.auth_token.as_deref(), args.auth_token_file.as_deref()) {
             Ok(tok) => tok,
             Err(err) => {
-                eprintln!("Error: {err}");
+                emit_error(is_json, &err);
                 return ExitCode::from(1);
             }
         };
@@ -921,27 +978,21 @@ fn execute_inspect(args: InspectArgs) -> ExitCode {
     match crate::management::query_inspect(&target, timeout, auth_token.as_deref()) {
         Ok(report) => {
             if is_json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if !print_json_pretty(&report) {
+                    return ExitCode::from(1);
+                }
             } else {
                 print_inspect_report_text(&report);
             }
             ExitCode::SUCCESS
         }
         Err(err) => {
-            if is_json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "error": format!("cannot connect to management endpoint at '{}': {}", crate::relay::format_endpoint(&target), err)
-                    })
-                );
-            } else {
-                eprintln!(
-                    "Error querying management endpoint at '{}': {}",
-                    crate::relay::format_endpoint(&target),
-                    err
-                );
-            }
+            let msg = format!(
+                "cannot connect to management endpoint at '{}': {}",
+                crate::relay::format_endpoint(&target),
+                err
+            );
+            emit_error(is_json, &msg);
             ExitCode::from(1)
         }
     }
@@ -958,10 +1009,10 @@ fn execute_run(args: RunArgs) -> ExitCode {
         }
     };
 
-    let content = match fs::read_to_string(&target_path) {
+    let content = match Config::load_yaml_file(&target_path) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("Error reading '{}': {}", target_path.display(), err);
+            eprintln!("Error: {}", err.reason);
             return ExitCode::from(1);
         }
     };
@@ -990,10 +1041,10 @@ fn execute_run(args: RunArgs) -> ExitCode {
         eprintln!("Warning: failed to register signal handlers: {}", err);
     }
 
-    let socket_path = std::env::var("RER_MGMT_SOCKET")
-        .or_else(|_| std::env::var("RER_HEALTH_SOCKET"))
-        .map(PathBuf::from)
-        .unwrap_or(args.health_socket);
+    let socket_path = resolve_socket_path(
+        args.health_socket,
+        &["RER_MGMT_SOCKET", "RER_HEALTH_SOCKET"],
+    );
 
     match crate::relay::Relay::start(&config) {
         Ok(relay) => {
@@ -1063,16 +1114,16 @@ fn execute_run(args: RunArgs) -> ExitCode {
 }
 
 fn execute_health(args: HealthArgs) -> ExitCode {
-    let socket_path = std::env::var("RER_HEALTH_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or(args.socket);
+    let socket_path = resolve_socket_path(args.socket, &["RER_HEALTH_SOCKET"]);
 
     let timeout = Duration::from_secs_f64(args.timeout.max(0.1));
     match crate::health::query_health(&socket_path, timeout) {
         Ok(report) => {
             let is_healthy = report.status == crate::health::STATUS_HEALTHY;
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if !print_json_pretty(&report) {
+                    return ExitCode::from(1);
+                }
             } else if is_healthy {
                 println!(
                     "OK: RER relay is healthy (uptime: {}s, streams: {})",
@@ -1098,7 +1149,7 @@ fn execute_health(args: HealthArgs) -> ExitCode {
                     "status": "unhealthy",
                     "error": format!("unable to connect to relay health socket at '{}': {}", socket_path.display(), err)
                 });
-                println!("{}", serde_json::to_string_pretty(&err_obj).unwrap());
+                print_json_pretty(&err_obj);
             } else {
                 eprintln!(
                     "Health check failed: unable to connect to relay health socket at '{}': {}",
@@ -1113,17 +1164,25 @@ fn execute_health(args: HealthArgs) -> ExitCode {
 
 fn execute_status(args: StatusArgs) -> ExitCode {
     let timeout = Duration::from_secs_f64(args.timeout.max(0.1));
-    let target = args.endpoint.unwrap_or_else(|| {
-        std::env::var("RER_MGMT_SOCKET")
-            .or_else(|_| std::env::var("RER_HEALTH_SOCKET"))
-            .unwrap_or_else(|_| args.socket.to_string_lossy().to_string())
-    });
+    let target = resolve_mgmt_target(
+        args.endpoint,
+        args.socket,
+        &["RER_MGMT_SOCKET", "RER_HEALTH_SOCKET"],
+    );
 
     let auth_token =
         match resolve_auth_token(args.auth_token.as_deref(), args.auth_token_file.as_deref()) {
             Ok(tok) => tok,
             Err(err) => {
-                eprintln!("Error: {err}");
+                if args.json {
+                    let err_obj = serde_json::json!({
+                        "status": "unknown",
+                        "error": err
+                    });
+                    print_json_pretty(&err_obj);
+                } else {
+                    eprintln!("Error: {err}");
+                }
                 return ExitCode::from(1);
             }
         };
@@ -1131,7 +1190,9 @@ fn execute_status(args: StatusArgs) -> ExitCode {
     match crate::management::query_status(&target, timeout, auth_token.as_deref()) {
         Ok(report) => {
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if !print_json_pretty(&report) {
+                    return ExitCode::from(1);
+                }
             } else {
                 println!("RER Relay Status: {}", report.status);
                 println!("Version: {}", report.version);
@@ -1173,7 +1234,7 @@ fn execute_status(args: StatusArgs) -> ExitCode {
                     "status": "unknown",
                     "error": format!("cannot connect to relay at '{}': {}", target, err)
                 });
-                println!("{}", serde_json::to_string_pretty(&err_obj).unwrap());
+                print_json_pretty(&err_obj);
             } else {
                 eprintln!(
                     "Error: cannot connect to RER relay at '{}': {}",
@@ -1187,13 +1248,11 @@ fn execute_status(args: StatusArgs) -> ExitCode {
 
 fn execute_diagnose(args: DiagnoseArgs) -> ExitCode {
     let timeout = Duration::from_secs_f64(args.timeout.max(0.1));
-    let target = args.endpoint.unwrap_or_else(|| {
-        args.socket
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| std::env::var("RER_MGMT_SOCKET").ok())
-            .or_else(|| std::env::var("RER_HEALTH_SOCKET").ok())
-            .unwrap_or_else(|| "/tmp/relay_health.sock".to_string())
-    });
+    let target = resolve_mgmt_target(
+        args.endpoint,
+        args.socket,
+        &["RER_MGMT_SOCKET", "RER_HEALTH_SOCKET"],
+    );
 
     let is_json = args.json || args.format == OutputFormat::Json;
 
@@ -1201,7 +1260,7 @@ fn execute_diagnose(args: DiagnoseArgs) -> ExitCode {
         match resolve_auth_token(args.auth_token.as_deref(), args.auth_token_file.as_deref()) {
             Ok(tok) => tok,
             Err(err) => {
-                eprintln!("Error: {err}");
+                emit_error(is_json, &err);
                 return ExitCode::from(1);
             }
         };
@@ -1209,7 +1268,9 @@ fn execute_diagnose(args: DiagnoseArgs) -> ExitCode {
     match crate::management::query_events(&target, timeout, auth_token.as_deref(), args.limit) {
         Ok(report) => {
             if is_json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if !print_json_pretty(&report) {
+                    return ExitCode::from(1);
+                }
             } else {
                 println!("RER Relay Diagnostic Events:");
                 println!("============================");
@@ -1265,20 +1326,12 @@ fn execute_diagnose(args: DiagnoseArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            if is_json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "error": format!("cannot connect to management endpoint at '{}': {}", crate::relay::format_endpoint(&target), err)
-                    })
-                );
-            } else {
-                eprintln!(
-                    "Error: cannot connect to RER management endpoint at '{}': {}",
-                    crate::relay::format_endpoint(&target),
-                    err
-                );
-            }
+            let msg = format!(
+                "cannot connect to management endpoint at '{}': {}",
+                crate::relay::format_endpoint(&target),
+                err
+            );
+            emit_error(is_json, &msg);
             ExitCode::from(1)
         }
     }
@@ -1286,11 +1339,11 @@ fn execute_diagnose(args: DiagnoseArgs) -> ExitCode {
 
 fn execute_metrics(args: MetricsArgs) -> ExitCode {
     let timeout = Duration::from_secs_f64(args.timeout.max(0.1));
-    let target = args.endpoint.unwrap_or_else(|| {
-        std::env::var("RER_MGMT_SOCKET")
-            .or_else(|_| std::env::var("RER_HEALTH_SOCKET"))
-            .unwrap_or_else(|_| args.socket.to_string_lossy().to_string())
-    });
+    let target = resolve_mgmt_target(
+        args.endpoint,
+        args.socket,
+        &["RER_MGMT_SOCKET", "RER_HEALTH_SOCKET"],
+    );
 
     let is_json = args.json || args.format == MetricsFormat::Json;
 
@@ -1298,7 +1351,7 @@ fn execute_metrics(args: MetricsArgs) -> ExitCode {
         match resolve_auth_token(args.auth_token.as_deref(), args.auth_token_file.as_deref()) {
             Ok(tok) => tok,
             Err(err) => {
-                eprintln!("Error: {err}");
+                emit_error(is_json, &err);
                 return ExitCode::from(1);
             }
         };
@@ -1306,7 +1359,9 @@ fn execute_metrics(args: MetricsArgs) -> ExitCode {
     match crate::management::query_metrics(&target, timeout, auth_token.as_deref()) {
         Ok(report) => {
             if is_json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if !print_json_pretty(&report) {
+                    return ExitCode::from(1);
+                }
             } else if args.format == MetricsFormat::Prometheus {
                 print!("{}", report.prometheus_text);
             } else {
@@ -1353,23 +1408,19 @@ fn execute_metrics(args: MetricsArgs) -> ExitCode {
                     }
                 }
             }
-            ExitCode::SUCCESS
+            if report.healthy {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
         }
         Err(err) => {
-            if is_json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "error": format!("cannot connect to management endpoint at '{}': {}", crate::relay::format_endpoint(&target), err)
-                    })
-                );
-            } else {
-                eprintln!(
-                    "Error: cannot connect to RER metrics at '{}': {}",
-                    crate::relay::format_endpoint(&target),
-                    err
-                );
-            }
+            let msg = format!(
+                "cannot connect to management endpoint at '{}': {}",
+                crate::relay::format_endpoint(&target),
+                err
+            );
+            emit_error(is_json, &msg);
             ExitCode::from(1)
         }
     }
@@ -1504,8 +1555,11 @@ fn run_generate_cli(args: GenerateArgs) -> ExitCode {
 
     match gen.run_udp(&args.target) {
         Ok(stats) => {
-            println!("{}", serde_json::to_string_pretty(&stats).unwrap());
-            ExitCode::SUCCESS
+            if print_json_pretty(&stats) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
         }
         Err(err) => {
             eprintln!("Traffic generation failed: {}", err);
@@ -1578,7 +1632,9 @@ fn run_fault_injection_cli(args: FaultInjectionArgs) -> ExitCode {
     }
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&results).unwrap());
+        if !print_json_pretty(&results) {
+            return ExitCode::from(1);
+        }
     } else {
         println!("\n=== RER Adversarial Fault-Injection Suite Results ===");
         println!(
@@ -1616,7 +1672,9 @@ fn run_benchmark_cli(args: BenchmarkArgs) -> ExitCode {
     match BenchmarkRunner::run_all() {
         Ok(results) => {
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&results).unwrap());
+                if !print_json_pretty(&results) {
+                    return ExitCode::from(1);
+                }
             } else {
                 println!("\n=== RER Benchmark Suite (Repeatable Baseline Measurements) ===");
                 println!(
@@ -1715,21 +1773,23 @@ fn execute_streams(args: StreamsArgs) -> ExitCode {
         return execute_streams_file(args);
     }
 
-    if args.socket.is_some() || args.endpoint.is_some() || std::env::var("RER_MGMT_SOCKET").is_ok()
+    if args.socket.is_some()
+        || args.endpoint.is_some()
+        || std::env::var("RER_MGMT_SOCKET").is_ok()
+        || std::env::var("RER_HEALTH_SOCKET").is_ok()
     {
-        let target = args.endpoint.unwrap_or_else(|| {
-            args.socket
-                .map(|p| p.to_string_lossy().to_string())
-                .or_else(|| std::env::var("RER_MGMT_SOCKET").ok())
-                .unwrap_or_else(|| "/tmp/relay_health.sock".to_string())
-        });
+        let target = resolve_mgmt_target(
+            args.endpoint,
+            args.socket,
+            &["RER_MGMT_SOCKET", "RER_HEALTH_SOCKET"],
+        );
         let timeout = Duration::from_secs_f64(args.timeout.max(0.1));
 
         let auth_token =
             match resolve_auth_token(args.auth_token.as_deref(), args.auth_token_file.as_deref()) {
                 Ok(tok) => tok,
                 Err(err) => {
-                    eprintln!("Error: {err}");
+                    emit_error(is_json, &err);
                     return ExitCode::from(1);
                 }
             };
@@ -1737,7 +1797,9 @@ fn execute_streams(args: StreamsArgs) -> ExitCode {
         match crate::management::query_streams(&target, timeout, auth_token.as_deref()) {
             Ok(report) => {
                 if is_json {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    if !print_json_pretty(&report) {
+                        return ExitCode::from(1);
+                    }
                 } else {
                     println!("Streams and Logical Interfaces (Runtime Status):");
                     println!("===============================================");
@@ -1784,40 +1846,28 @@ fn execute_streams(args: StreamsArgs) -> ExitCode {
                         }
                     }
                 }
-                return ExitCode::SUCCESS;
+                return if report.status == crate::health::STATUS_HEALTHY {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
             }
             Err(err) => {
-                if is_json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "error": format!("cannot connect to management endpoint at '{}': {}", crate::relay::format_endpoint(&target), err)
-                        })
-                    );
-                } else {
-                    eprintln!(
-                        "Error: cannot connect to management endpoint at '{}': {}",
-                        crate::relay::format_endpoint(&target),
-                        err
-                    );
-                }
+                let msg = format!(
+                    "cannot connect to management endpoint at '{}': {}",
+                    crate::relay::format_endpoint(&target),
+                    err
+                );
+                emit_error(is_json, &msg);
                 return ExitCode::from(1);
             }
         }
     }
 
-    if is_json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "error": "missing configuration file argument; provide a path or use --config <FILE>"
-            })
-        );
-    } else {
-        eprintln!(
-            "Error: missing configuration file argument; provide a path or use --config <FILE>"
-        );
-    }
+    emit_error(
+        is_json,
+        "missing configuration file argument; provide a path or use --config <FILE>",
+    );
     ExitCode::from(1)
 }
 
@@ -1827,35 +1877,18 @@ fn execute_streams_file(args: StreamsArgs) -> ExitCode {
     let target_path = match args.file.or(args.config) {
         Some(p) => p,
         None => {
-            if is_json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "error": "missing configuration file argument; provide a path or use --config <FILE>"
-                    })
-                );
-            } else {
-                eprintln!(
-                    "Error: missing configuration file argument; provide a path or use --config <FILE>"
-                );
-            }
+            emit_error(
+                is_json,
+                "missing configuration file argument; provide a path or use --config <FILE>",
+            );
             return ExitCode::from(1);
         }
     };
 
-    let content = match fs::read_to_string(&target_path) {
+    let content = match Config::load_yaml_file(&target_path) {
         Ok(c) => c,
         Err(err) => {
-            if is_json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "error": format!("failed to read '{}': {}", target_path.display(), err)
-                    })
-                );
-            } else {
-                eprintln!("Error reading '{}': {}", target_path.display(), err);
-            }
+            emit_error(is_json, &err.reason);
             return ExitCode::from(1);
         }
     };
@@ -1864,13 +1897,10 @@ fn execute_streams_file(args: StreamsArgs) -> ExitCode {
         Ok(cfg) => cfg,
         Err(errs) => {
             if is_json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "error": "parse failed",
-                        "details": errs.iter().map(|e| e.to_string()).collect::<Vec<_>>()
-                    })
-                );
+                print_json_pretty(&serde_json::json!({
+                    "error": "parse failed",
+                    "details": errs.iter().map(|e| e.to_string()).collect::<Vec<_>>()
+                }));
             } else {
                 eprintln!("Cannot inspect streams from invalid configuration (parse failed):");
                 for err in errs {
@@ -1884,13 +1914,10 @@ fn execute_streams_file(args: StreamsArgs) -> ExitCode {
     let semantic_errors = config.validate();
     if !semantic_errors.is_empty() {
         if is_json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "error": "validation failed",
-                    "details": semantic_errors.iter().map(|e| e.to_string()).collect::<Vec<_>>()
-                })
-            );
+            print_json_pretty(&serde_json::json!({
+                "error": "validation failed",
+                "details": semantic_errors.iter().map(|e| e.to_string()).collect::<Vec<_>>()
+            }));
         } else {
             eprintln!("Cannot inspect streams from invalid configuration (validation failed):");
             for err in semantic_errors {
@@ -1903,7 +1930,9 @@ fn execute_streams_file(args: StreamsArgs) -> ExitCode {
     let report = build_streams_report(&config);
 
     if is_json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        if !print_json_pretty(&report) {
+            return ExitCode::from(1);
+        }
     } else {
         print_streams_report_text(&report);
     }
@@ -2284,8 +2313,12 @@ fn execute_replay(args: ReplayArgs) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_auth_token_with_env;
+    use super::{
+        resolve_auth_token_with_env, resolve_mgmt_target, resolve_socket_path,
+        DEFAULT_HEALTH_SOCKET,
+    };
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2344,5 +2377,31 @@ mod tests {
             Ok(None)
         );
         assert_eq!(resolve_auth_token_with_env(None, None, None), Ok(None));
+    }
+
+    #[test]
+    fn test_resolve_socket_path_prefers_cli_over_env_and_default() {
+        let env_var = "RER_TEST_CLI_SOCKET_PRECEDENCE";
+        std::env::set_var(env_var, "/tmp/from_env.sock");
+
+        let explicit = resolve_socket_path(Some(PathBuf::from("/tmp/from_cli.sock")), &[env_var]);
+        assert_eq!(explicit, PathBuf::from("/tmp/from_cli.sock"));
+
+        let from_env = resolve_socket_path(None, &[env_var]);
+        assert_eq!(from_env, PathBuf::from("/tmp/from_env.sock"));
+
+        std::env::remove_var(env_var);
+        let fallback = resolve_socket_path(None, &[env_var]);
+        assert_eq!(fallback, PathBuf::from(DEFAULT_HEALTH_SOCKET));
+    }
+
+    #[test]
+    fn test_resolve_mgmt_target_prefers_endpoint_then_socket() {
+        let target = resolve_mgmt_target(
+            Some("127.0.0.1:9443".to_string()),
+            Some(PathBuf::from("/tmp/from_cli.sock")),
+            &[],
+        );
+        assert_eq!(target, "127.0.0.1:9443");
     }
 }
