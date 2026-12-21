@@ -157,13 +157,8 @@ pub fn is_test_endpoint(endpoint: &str) -> bool {
         return false;
     }
 
-    // Unix domain sockets
-    if ep.starts_with('/')
-        || ep.starts_with("./")
-        || ep.starts_with("../")
-        || ep.ends_with(".sock")
-        || ep.contains(".sock")
-    {
+    // Unix domain sockets (explicit filesystem paths only)
+    if ep.starts_with('/') || ep.starts_with("./") || ep.starts_with("../") {
         return true;
     }
 
@@ -191,42 +186,7 @@ pub fn is_test_endpoint(endpoint: &str) -> bool {
 
     // Check IP addresses
     if let Ok(ip) = host.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(v4) => {
-                if v4.is_loopback() {
-                    return true;
-                }
-                let octets = v4.octets();
-                // 192.0.2.0/24 (TEST-NET-1)
-                if octets[0] == 192 && octets[1] == 0 && octets[2] == 2 {
-                    return true;
-                }
-                // 198.51.100.0/24 (TEST-NET-2)
-                if octets[0] == 198 && octets[1] == 51 && octets[2] == 100 {
-                    return true;
-                }
-                // 203.0.113.0/24 (TEST-NET-3)
-                if octets[0] == 203 && octets[1] == 0 && octets[2] == 113 {
-                    return true;
-                }
-                // 198.18.0.0/15 (Benchmarking)
-                if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
-                    return true;
-                }
-                return false;
-            }
-            IpAddr::V6(v6) => {
-                if v6.is_loopback() {
-                    return true;
-                }
-                let segments = v6.segments();
-                // 2001:db8::/32 (Documentation prefix)
-                if segments[0] == 0x2001 && segments[1] == 0x0db8 {
-                    return true;
-                }
-                return false;
-            }
-        }
+        return is_test_ip(ip);
     }
 
     // Check domain names
@@ -243,6 +203,43 @@ pub fn is_test_endpoint(endpoint: &str) -> bool {
     }
 
     false
+}
+
+/// Evaluates whether an IP address belongs to an authorized loopback or test/documentation range.
+fn is_test_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return true;
+            }
+            let octets = v4.octets();
+            // 192.0.2.0/24 (TEST-NET-1)
+            if octets[0] == 192 && octets[1] == 0 && octets[2] == 2 {
+                return true;
+            }
+            // 198.51.100.0/24 (TEST-NET-2)
+            if octets[0] == 198 && octets[1] == 51 && octets[2] == 100 {
+                return true;
+            }
+            // 203.0.113.0/24 (TEST-NET-3)
+            if octets[0] == 203 && octets[1] == 0 && octets[2] == 113 {
+                return true;
+            }
+            // 198.18.0.0/15 (Benchmarking)
+            if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+                return true;
+            }
+            false
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            let segments = v6.segments();
+            // 2001:db8::/32 (Documentation prefix)
+            segments[0] == 0x2001 && segments[1] == 0x0db8
+        }
+    }
 }
 
 /// Matches a packet against configured stream, endpoint, and time-range filters.
@@ -436,6 +433,16 @@ pub fn execute_replay_session<P: AsRef<Path>>(
             "no socket addresses resolved for destination '{dest}'"
         ));
     }
+    if !config.allow_non_test_destinations {
+        for addr in &addrs {
+            if !is_test_ip(addr.ip()) {
+                return Err(format!(
+                    "refusing to replay capture to resolved non-test address '{}' for destination '{dest}'. Replay targets are restricted to loopback and test networks by default for operational safety (SPEC §12, §17). Use --allow-non-test-destinations to override.",
+                    addr.ip()
+                ));
+            }
+        }
+    }
     let target_addr = addrs[0];
 
     // Determine timing mode string
@@ -622,7 +629,27 @@ mod tests {
         assert!(!is_test_endpoint("192.168.1.1:5000"));
         assert!(!is_test_endpoint("mission.space:5000"));
         assert!(!is_test_endpoint("relay.prod.internal:5000"));
+        assert!(!is_test_endpoint("evil.sock.example.com:5000"));
+        assert!(!is_test_endpoint("api.sock.prod.internal:8080"));
+        assert!(!is_test_endpoint("evil.sock:5000"));
+        assert!(!is_test_endpoint("evil.sock"));
         assert!(!is_test_endpoint(""));
+    }
+
+    #[test]
+    fn test_is_test_ip() {
+        assert!(is_test_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_test_ip("::1".parse().unwrap()));
+        assert!(is_test_ip("192.0.2.1".parse().unwrap()));
+        assert!(is_test_ip("198.51.100.2".parse().unwrap()));
+        assert!(is_test_ip("203.0.113.10".parse().unwrap()));
+        assert!(is_test_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_test_ip("2001:db8::1".parse().unwrap()));
+
+        assert!(!is_test_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_test_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_test_ip("192.168.1.1".parse().unwrap()));
+        assert!(!is_test_ip("2001:4860:4860::8888".parse().unwrap()));
     }
 
     #[test]
