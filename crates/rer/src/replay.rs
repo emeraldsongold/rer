@@ -242,6 +242,27 @@ fn is_test_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Validates that all resolved socket addresses belong to authorized loopback or test ranges
+/// unless `allow_non_test_destinations` is explicitly enabled.
+fn validate_resolved_addrs(
+    dest: &str,
+    addrs: &[SocketAddr],
+    allow_non_test_destinations: bool,
+) -> Result<(), String> {
+    if allow_non_test_destinations {
+        return Ok(());
+    }
+    for addr in addrs {
+        if !is_test_ip(addr.ip()) {
+            return Err(format!(
+                "refusing to replay capture to resolved non-test address '{}' for destination '{dest}'. Replay targets are restricted to loopback and test networks by default for operational safety (SPEC §12, §17). Use --allow-non-test-destinations to override.",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Matches a packet against configured stream, endpoint, and time-range filters.
 #[must_use]
 pub fn matches_filter(pkt: &CapturedPacket, first_ts: Duration, config: &ReplayConfig) -> bool {
@@ -433,16 +454,7 @@ pub fn execute_replay_session<P: AsRef<Path>>(
             "no socket addresses resolved for destination '{dest}'"
         ));
     }
-    if !config.allow_non_test_destinations {
-        for addr in &addrs {
-            if !is_test_ip(addr.ip()) {
-                return Err(format!(
-                    "refusing to replay capture to resolved non-test address '{}' for destination '{dest}'. Replay targets are restricted to loopback and test networks by default for operational safety (SPEC §12, §17). Use --allow-non-test-destinations to override.",
-                    addr.ip()
-                ));
-            }
-        }
-    }
+    validate_resolved_addrs(dest, &addrs, config.allow_non_test_destinations)?;
     let target_addr = addrs[0];
 
     // Determine timing mode string
@@ -631,6 +643,9 @@ mod tests {
         assert!(!is_test_endpoint("relay.prod.internal:5000"));
         assert!(!is_test_endpoint("evil.sock.example.com:5000"));
         assert!(!is_test_endpoint("api.sock.prod.internal:8080"));
+        assert!(!is_test_endpoint("tcp://evil.sock.example.com:5000"));
+        assert!(!is_test_endpoint("udp://evil.sock:5000"));
+        assert!(!is_test_endpoint("http://evil.sock/foo"));
         assert!(!is_test_endpoint("evil.sock:5000"));
         assert!(!is_test_endpoint("evil.sock"));
         assert!(!is_test_endpoint(""));
@@ -650,6 +665,18 @@ mod tests {
         assert!(!is_test_ip("10.0.0.1".parse().unwrap()));
         assert!(!is_test_ip("192.168.1.1".parse().unwrap()));
         assert!(!is_test_ip("2001:4860:4860::8888".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_validate_resolved_addrs() {
+        let loopback: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let test_net: SocketAddr = "198.51.100.2:5000".parse().unwrap();
+        let public_ip: SocketAddr = "8.8.8.8:53".parse().unwrap();
+
+        assert!(validate_resolved_addrs("host.test:5000", &[loopback, test_net], false).is_ok());
+        assert!(validate_resolved_addrs("host.test:5000", &[public_ip], false).is_err());
+        assert!(validate_resolved_addrs("host.test:5000", &[loopback, public_ip], false).is_err());
+        assert!(validate_resolved_addrs("host.test:5000", &[public_ip], true).is_ok());
     }
 
     #[test]
