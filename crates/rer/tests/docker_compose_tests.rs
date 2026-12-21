@@ -177,8 +177,8 @@ fn test_docker_compose_files_syntax_and_settings() {
 
     for path in [&single_compose, &chain_compose] {
         let content = fs::read_to_string(path).expect("read compose file");
-        let parsed: serde_yaml::Value =
-            serde_yaml::from_str(&content).expect("compose file must be valid YAML");
+        let parsed: yaml_serde::Value =
+            yaml_serde::from_str(&content).expect("compose file must be valid YAML");
 
         let services = parsed["services"].as_mapping().expect("services mapping");
         for (_svc_name, svc_val) in services {
