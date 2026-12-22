@@ -28,6 +28,8 @@ pub const MAX_PACKET_SIZE: usize = 1024 * 1024;
 pub const MAX_BLOCK_SIZE: usize = 16 * 1024 * 1024;
 /// Maximum total packets ingested in a single session.
 pub const MAX_PACKETS: usize = 1_000_000;
+/// Maximum number of PCAPNG interfaces tracked per section.
+pub const MAX_INTERFACES: usize = 65_536;
 
 /// Supported link-layer header types (DLT / LINKTYPE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -413,6 +415,12 @@ pub fn parse_pcapng(buf: &[u8]) -> Result<Vec<CapturedPacket>, CaptureError> {
         match block_type {
             0x0A0D0D0A => {
                 // Section Header Block (SHB)
+                if body.len() < 16 {
+                    return Err(CaptureError::MalformedBlock(format!(
+                        "truncated SHB body: got {} bytes, minimum 16",
+                        body.len()
+                    )));
+                }
                 let version_major = read_u16(&body[4..6], is_big_endian);
                 let version_minor = read_u16(&body[6..8], is_big_endian);
                 if version_major != 1 {
@@ -429,6 +437,11 @@ pub fn parse_pcapng(buf: &[u8]) -> Result<Vec<CapturedPacket>, CaptureError> {
                         "truncated IDB body".to_string(),
                     ));
                 }
+                if interfaces.len() >= MAX_INTERFACES {
+                    return Err(CaptureError::MalformedBlock(format!(
+                        "IDB count exceeds limit {MAX_INTERFACES}"
+                    )));
+                }
                 let link_val = read_u16(&body[0..2], is_big_endian) as u32;
                 let link_type = LinkType::from_u32(link_val)?;
                 let mut ts_resol = 6u8; // default: 10^-6 (microseconds)
@@ -443,7 +456,10 @@ pub fn parse_pcapng(buf: &[u8]) -> Result<Vec<CapturedPacket>, CaptureError> {
                         break;
                     }
                     if opt_offset + opt_len > body.len() {
-                        break;
+                        return Err(CaptureError::MalformedBlock(format!(
+                            "truncated IDB option {opt_code}: length {opt_len} exceeds remaining {} bytes",
+                            body.len() - opt_offset
+                        )));
                     }
                     if opt_code == 9 && opt_len >= 1 {
                         ts_resol = body[opt_offset];
@@ -468,6 +484,11 @@ pub fn parse_pcapng(buf: &[u8]) -> Result<Vec<CapturedPacket>, CaptureError> {
                     return Err(CaptureError::MalformedBlock(format!(
                         "EPB references unknown interface {iface_id} (interfaces count: {})",
                         interfaces.len()
+                    )));
+                }
+                if index >= MAX_PACKETS {
+                    return Err(CaptureError::MalformedBlock(format!(
+                        "capture exceeds maximum packet limit ({MAX_PACKETS})"
                     )));
                 }
                 let ts_high = read_u32(&body[4..8], is_big_endian) as u64;
@@ -495,9 +516,6 @@ pub fn parse_pcapng(buf: &[u8]) -> Result<Vec<CapturedPacket>, CaptureError> {
                 let packet = decode_packet(index, timestamp, origlen, iface.link_type, pkt_bytes)?;
                 packets.push(packet);
                 index += 1;
-                if index >= MAX_PACKETS {
-                    break;
-                }
             }
             0x00000003 => {
                 // Simple Packet Block (SPB)
@@ -511,6 +529,11 @@ pub fn parse_pcapng(buf: &[u8]) -> Result<Vec<CapturedPacket>, CaptureError> {
                         "SPB encountered without preceding IDB".to_string(),
                     ));
                 }
+                if index >= MAX_PACKETS {
+                    return Err(CaptureError::MalformedBlock(format!(
+                        "capture exceeds maximum packet limit ({MAX_PACKETS})"
+                    )));
+                }
                 let origlen = read_u32(&body[0..4], is_big_endian) as usize;
                 let caplen = body.len() - 4;
                 let take = caplen.min(origlen);
@@ -520,9 +543,6 @@ pub fn parse_pcapng(buf: &[u8]) -> Result<Vec<CapturedPacket>, CaptureError> {
                     decode_packet(index, Duration::ZERO, origlen, iface.link_type, pkt_bytes)?;
                 packets.push(packet);
                 index += 1;
-                if index >= MAX_PACKETS {
-                    break;
-                }
             }
             _ => {
                 // Safely ignore unknown or optional block types
@@ -712,11 +732,12 @@ pub fn decode_packet(
             let src_port = u16::from_be_bytes([udp_bytes[0], udp_bytes[1]]);
             let dst_port = u16::from_be_bytes([udp_bytes[2], udp_bytes[3]]);
             let udp_len = u16::from_be_bytes([udp_bytes[4], udp_bytes[5]]) as usize;
-            let payload_len = if udp_len >= 8 {
-                (udp_len - 8).min(max_transport_len.saturating_sub(8))
-            } else {
-                max_transport_len.saturating_sub(8)
-            };
+            if udp_len < 8 {
+                return Err(CaptureError::MalformedPacket(format!(
+                    "invalid IPv4 UDP length {udp_len} (minimum 8)"
+                )));
+            }
+            let payload_len = (udp_len - 8).min(max_transport_len.saturating_sub(8));
             let payload_start = transport_offset + 8;
             let payload_end = (payload_start + payload_len).min(raw_bytes.len());
             let payload = raw_bytes[payload_start..payload_end].to_vec();
@@ -740,6 +761,11 @@ pub fn decode_packet(
             let src_port = u16::from_be_bytes([tcp_bytes[0], tcp_bytes[1]]);
             let dst_port = u16::from_be_bytes([tcp_bytes[2], tcp_bytes[3]]);
             let data_offset = ((tcp_bytes[12] >> 4) * 4) as usize;
+            if data_offset < 20 {
+                return Err(CaptureError::MalformedPacket(format!(
+                    "invalid IPv4 TCP data offset {data_offset} (minimum 20)"
+                )));
+            }
             let payload_start = transport_offset + data_offset;
             let payload = if payload_start <= raw_bytes.len() {
                 let end = (transport_offset + max_transport_len).min(raw_bytes.len());
@@ -822,7 +848,12 @@ pub fn decode_packet(
             let src_port = u16::from_be_bytes([udp_bytes[0], udp_bytes[1]]);
             let dst_port = u16::from_be_bytes([udp_bytes[2], udp_bytes[3]]);
             let udp_len = u16::from_be_bytes([udp_bytes[4], udp_bytes[5]]) as usize;
-            let payload_len = udp_len.saturating_sub(8);
+            if udp_len < 8 {
+                return Err(CaptureError::MalformedPacket(format!(
+                    "invalid IPv6 UDP length {udp_len} (minimum 8)"
+                )));
+            }
+            let payload_len = udp_len - 8;
             let payload_start = curr_offset + 8;
             let payload_end = (payload_start + payload_len).min(raw_bytes.len());
             let payload = raw_bytes[payload_start..payload_end].to_vec();
@@ -845,6 +876,11 @@ pub fn decode_packet(
             let src_port = u16::from_be_bytes([tcp_bytes[0], tcp_bytes[1]]);
             let dst_port = u16::from_be_bytes([tcp_bytes[2], tcp_bytes[3]]);
             let data_offset = ((tcp_bytes[12] >> 4) * 4) as usize;
+            if data_offset < 20 {
+                return Err(CaptureError::MalformedPacket(format!(
+                    "invalid IPv6 TCP data offset {data_offset} (minimum 20)"
+                )));
+            }
             let payload_start = curr_offset + data_offset;
             let payload = if payload_start <= raw_bytes.len() {
                 raw_bytes[payload_start..].to_vec()
@@ -1121,4 +1157,130 @@ pub fn build_synthetic_pcapng(link_type: LinkType, packets: &[SyntheticPacket]) 
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_shb_with_body(body: &[u8]) -> Vec<u8> {
+        let block_len = (12 + body.len()) as u32;
+        let mut out = Vec::with_capacity(block_len as usize);
+        out.extend_from_slice(&[0x0a, 0x0d, 0x0d, 0x0a]);
+        out.extend_from_slice(&block_len.to_le_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(&block_len.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn test_parse_pcapng_short_shb_rejected() {
+        // 16-byte SHB (body = 4 bytes: BOM only) previously panicked on body[4..6].
+        let shb_4 = build_shb_with_body(&[0x4d, 0x3c, 0x2b, 0x1a]);
+        assert!(matches!(
+            parse_pcapng(&shb_4),
+            Err(CaptureError::MalformedBlock(_))
+        ));
+
+        // 20-byte SHB (body = 8 bytes: BOM + version, missing section length).
+        let shb_8 = build_shb_with_body(&[0x4d, 0x3c, 0x2b, 0x1a, 1, 0, 0, 0]);
+        assert!(matches!(
+            parse_pcapng(&shb_8),
+            Err(CaptureError::MalformedBlock(_))
+        ));
+    }
+
+    #[test]
+    fn test_parse_pcapng_truncated_idb_option_rejected() {
+        let mut buf = Vec::new();
+        let mut shb_body = Vec::new();
+        shb_body.extend_from_slice(&[0x4d, 0x3c, 0x2b, 0x1a]);
+        shb_body.extend_from_slice(&1u16.to_le_bytes());
+        shb_body.extend_from_slice(&0u16.to_le_bytes());
+        shb_body.extend_from_slice(&(-1i64).to_le_bytes());
+        buf.extend_from_slice(&build_shb_with_body(&shb_body));
+
+        let mut idb_body = Vec::new();
+        idb_body.extend_from_slice(&1u16.to_le_bytes()); // Ethernet
+        idb_body.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+        idb_body.extend_from_slice(&65535u32.to_le_bytes()); // SnapLen
+                                                             // Option code 9 (if_tsresol) claiming length 8 with 0 bytes remaining
+        idb_body.extend_from_slice(&9u16.to_le_bytes());
+        idb_body.extend_from_slice(&8u16.to_le_bytes());
+
+        let idb_len = (12 + idb_body.len()) as u32;
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&idb_len.to_le_bytes());
+        buf.extend_from_slice(&idb_body);
+        buf.extend_from_slice(&idb_len.to_le_bytes());
+
+        assert!(matches!(
+            parse_pcapng(&buf),
+            Err(CaptureError::MalformedBlock(_))
+        ));
+    }
+
+    #[test]
+    fn test_decode_packet_ipv4_tcp_data_offset_zero_rejected() {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45; // IPv4, IHL=20
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[9] = 6; // TCP
+                    // TCP header starts at 20; byte 12 (offset 32) holds data_offset=0
+        pkt[32] = 0x00;
+        assert!(matches!(
+            decode_packet(0, Duration::ZERO, pkt.len(), LinkType::Raw, &pkt),
+            Err(CaptureError::MalformedPacket(_))
+        ));
+    }
+
+    #[test]
+    fn test_decode_packet_ipv6_tcp_data_offset_zero_rejected() {
+        let mut pkt = vec![0u8; 60];
+        pkt[0] = 0x60; // IPv6
+        pkt[4..6].copy_from_slice(&20u16.to_be_bytes());
+        pkt[6] = 6; // TCP
+                    // TCP header starts at 40; byte 12 (offset 52) holds data_offset=0
+        pkt[52] = 0x00;
+        assert!(matches!(
+            decode_packet(0, Duration::ZERO, pkt.len(), LinkType::Raw, &pkt),
+            Err(CaptureError::MalformedPacket(_))
+        ));
+    }
+
+    #[test]
+    fn test_decode_packet_ipv4_malformed_udp_length_rejected() {
+        for bad_len in [0u16, 4, 7] {
+            let mut pkt = vec![0u8; 32];
+            pkt[0] = 0x45; // IPv4, IHL=20
+            pkt[2..4].copy_from_slice(&32u16.to_be_bytes());
+            pkt[9] = 17; // UDP
+            pkt[24..26].copy_from_slice(&bad_len.to_be_bytes());
+            assert!(
+                matches!(
+                    decode_packet(0, Duration::ZERO, pkt.len(), LinkType::Raw, &pkt),
+                    Err(CaptureError::MalformedPacket(_))
+                ),
+                "expected MalformedPacket for IPv4 UDP length {bad_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_decode_packet_ipv6_malformed_udp_length_rejected() {
+        for bad_len in [0u16, 4, 7] {
+            let mut pkt = vec![0u8; 52];
+            pkt[0] = 0x60; // IPv6
+            pkt[4..6].copy_from_slice(&12u16.to_be_bytes());
+            pkt[6] = 17; // UDP
+            pkt[44..46].copy_from_slice(&bad_len.to_be_bytes());
+            assert!(
+                matches!(
+                    decode_packet(0, Duration::ZERO, pkt.len(), LinkType::Raw, &pkt),
+                    Err(CaptureError::MalformedPacket(_))
+                ),
+                "expected MalformedPacket for IPv6 UDP length {bad_len}"
+            );
+        }
+    }
 }
