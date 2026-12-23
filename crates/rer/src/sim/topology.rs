@@ -7,6 +7,7 @@
 //! unreachable relays yield incomplete or unknown outcomes (never pass) and local send
 //! success is never reported as downstream delivery.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,8 +18,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, DropPolicy, SequenceConfig, TransportType};
-use crate::diagnostics::DiagnosticStage;
-use crate::relay::Relay;
+use crate::diagnostics::{DiagnosticBuffer, DiagnosticStage};
+use crate::relay::{PreboundSocket, Relay};
 
 use super::channel::{ImpairmentConfig, SimulatedChannel};
 use super::generator::{GeneratorConfig, SplitMix64, TrafficGenerator};
@@ -665,24 +666,40 @@ impl TestController {
             }
         }
 
-        // 2. Pre-allocate distinct ephemeral listen ports for each relay
+        // 2. Pre-allocate distinct ephemeral listen sockets for each relay
         let mut relay_listen_ports = Vec::with_capacity(num_relays);
+        let mut relay_prebound_sockets: Vec<Option<PreboundSocket>> =
+            Vec::with_capacity(num_relays);
         for r in &config.relays {
-            let port = match r.ingress_transport {
-                TransportType::Udp => {
-                    let s = UdpSocket::bind("127.0.0.1:0")?;
-                    let p = s.local_addr()?.port();
-                    drop(s);
-                    p
-                }
-                TransportType::Tcp => {
-                    let l = TcpListener::bind("127.0.0.1:0")?;
-                    let p = l.local_addr()?.port();
-                    drop(l);
-                    p
-                }
-            };
-            relay_listen_ports.push(port);
+            if r.simulate_unreachable {
+                let port = match r.ingress_transport {
+                    TransportType::Udp => {
+                        let s = UdpSocket::bind("127.0.0.1:0")?;
+                        s.local_addr()?.port()
+                    }
+                    TransportType::Tcp => {
+                        let l = TcpListener::bind("127.0.0.1:0")?;
+                        l.local_addr()?.port()
+                    }
+                };
+                relay_listen_ports.push(port);
+                relay_prebound_sockets.push(None);
+            } else {
+                let (port, socket) = match r.ingress_transport {
+                    TransportType::Udp => {
+                        let s = UdpSocket::bind("127.0.0.1:0")?;
+                        let p = s.local_addr()?.port();
+                        (p, PreboundSocket::Udp(s))
+                    }
+                    TransportType::Tcp => {
+                        let l = TcpListener::bind("127.0.0.1:0")?;
+                        let p = l.local_addr()?.port();
+                        (p, PreboundSocket::Tcp(l))
+                    }
+                };
+                relay_listen_ports.push(port);
+                relay_prebound_sockets.push(Some(socket));
+            }
         }
 
         // 3. Setup optional impairment channels between hops
@@ -818,9 +835,14 @@ instances:
             let relay_cfg = Config::from_yaml_str(&relay_yaml)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{:?}", e)))?;
 
-            let relay = Relay::start(&relay_cfg).map_err(|e| {
-                io::Error::other(format!("failed to start relay '{}': {}", r.id, e))
-            })?;
+            let mut sockets = HashMap::new();
+            if let Some(socket) = relay_prebound_sockets[idx].take() {
+                sockets.insert(format!("stream-{}", r.id), socket);
+            }
+            let relay = Relay::start_with_sockets(&relay_cfg, DiagnosticBuffer::new(1024), sockets)
+                .map_err(|e| {
+                    io::Error::other(format!("failed to start relay '{}': {}", r.id, e))
+                })?;
 
             relay_instances.push((idx, r.id.clone(), relay));
         }
