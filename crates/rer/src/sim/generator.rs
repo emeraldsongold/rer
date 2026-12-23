@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::packet::Packet;
-use super::sha256::sha256_hex;
+use super::sha256::Sha256Hasher;
 
 /// Deterministic 64-bit pseudo-random number generator (SplitMix64).
 #[derive(Debug, Clone)]
@@ -153,15 +153,15 @@ impl TrafficGenerator {
     /// Computes the expected SHA-256 stream hash for `count` packets generated with this config.
     pub fn expected_stream_hash(&self, count: u64) -> String {
         let mut sim = Self::new(self.config.clone());
-        let mut all_payloads = Vec::with_capacity((count as usize) * self.config.packet_size);
+        let mut hasher = Sha256Hasher::new();
         for _ in 0..count {
             if let Some(pkt) = sim.next_packet() {
-                all_payloads.extend_from_slice(&pkt.payload);
+                hasher.update(&pkt.payload);
             } else {
                 break;
             }
         }
-        sha256_hex(&all_payloads)
+        hasher.finalize_hex()
     }
 
     /// Produces the next packet in the deterministic stream, or `None` if count/duration is reached.
@@ -230,7 +230,7 @@ impl TrafficGenerator {
         self.start_time = Some(start);
 
         let mut total_bytes = 0u64;
-        let mut all_payloads = Vec::new();
+        let mut hasher = Sha256Hasher::new();
         let mut burst_counter = 0;
         let mut next_burst_time = Instant::now();
 
@@ -238,7 +238,7 @@ impl TrafficGenerator {
             let bytes = pkt.to_bytes();
             socket.send(&bytes)?;
             total_bytes += bytes.len() as u64;
-            all_payloads.extend_from_slice(&pkt.payload);
+            hasher.update(&pkt.payload);
 
             burst_counter += 1;
             if burst_counter >= burst {
@@ -256,7 +256,7 @@ impl TrafficGenerator {
         }
 
         let elapsed = start.elapsed();
-        let stream_hash = sha256_hex(&all_payloads);
+        let stream_hash = hasher.finalize_hex();
 
         Ok(GeneratorStats {
             packets_emitted: self.emitted_count,
@@ -314,7 +314,7 @@ impl TrafficGenerator {
         self.start_time = Some(start);
 
         let mut total_bytes = 0u64;
-        let mut all_payloads = Vec::new();
+        let mut hasher = Sha256Hasher::new();
         let mut burst_counter = 0;
         let mut next_burst_time = Instant::now();
 
@@ -323,7 +323,7 @@ impl TrafficGenerator {
             let frame = crate::framing::encode_frame(&pkt_bytes);
             stream.write_all(&frame)?;
             total_bytes += frame.len() as u64;
-            all_payloads.extend_from_slice(&pkt.payload);
+            hasher.update(&pkt.payload);
 
             burst_counter += 1;
             if burst_counter >= burst {
@@ -341,7 +341,7 @@ impl TrafficGenerator {
         stream.flush()?;
 
         let elapsed = start.elapsed();
-        let stream_hash = sha256_hex(&all_payloads);
+        let stream_hash = hasher.finalize_hex();
 
         Ok(GeneratorStats {
             packets_emitted: self.emitted_count,

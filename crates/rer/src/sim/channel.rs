@@ -217,6 +217,13 @@ impl OutageSchedule {
     }
 }
 
+/// Default maximum number of packets buffered during scheduled outage windows.
+pub const DEFAULT_MAX_OUTAGE_BUFFER: usize = 4096;
+
+fn default_max_outage_buffer() -> usize {
+    DEFAULT_MAX_OUTAGE_BUFFER
+}
+
 /// Configuration for simulated network impairments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpairmentConfig {
@@ -243,6 +250,9 @@ pub struct ImpairmentConfig {
     /// Whether to buffer packets arriving during outage windows instead of dropping them
     #[serde(default)]
     pub buffer_during_outage: bool,
+    /// Maximum number of packets retained in the outage buffer when `buffer_during_outage` is true
+    #[serde(default = "default_max_outage_buffer")]
+    pub max_outage_buffer: usize,
 }
 
 impl ImpairmentConfig {
@@ -255,6 +265,12 @@ impl ImpairmentConfig {
     /// Configures whether to buffer packets arriving during outage windows.
     pub fn with_buffer_during_outage(mut self, buffer: bool) -> Self {
         self.buffer_during_outage = buffer;
+        self
+    }
+
+    /// Configures the maximum number of packets retained in the outage buffer.
+    pub fn with_max_outage_buffer(mut self, max_outage_buffer: usize) -> Self {
+        self.max_outage_buffer = max_outage_buffer;
         self
     }
 }
@@ -270,6 +286,7 @@ impl Default for ImpairmentConfig {
             jitter_ms: 0,
             outage_schedule: None,
             buffer_during_outage: false,
+            max_outage_buffer: DEFAULT_MAX_OUTAGE_BUFFER,
         }
     }
 }
@@ -423,7 +440,9 @@ impl SimulatedChannel {
                                 self.apply_impairments_to_packet(p, &mut held_packet, &mut output);
                             }
                         }
-                        self.outage_buffer.push(packet);
+                        if self.outage_buffer.len() < self.config.max_outage_buffer {
+                            self.outage_buffer.push(packet);
+                        }
                         continue;
                     } else {
                         // Dropped during outage window
@@ -472,7 +491,9 @@ impl SimulatedChannel {
                     // Outage schedule check
                     if let Some(ref schedule) = self.config.outage_schedule {
                         if schedule.is_in_outage(recv_ms) {
-                            if self.config.buffer_during_outage {
+                            if self.config.buffer_during_outage
+                                && outage_udp_buf.len() < self.config.max_outage_buffer
+                            {
                                 outage_udp_buf.push(data.to_vec());
                             }
                             continue;
@@ -601,6 +622,7 @@ mod tests {
             jitter_ms: 0,
             outage_schedule: Some(OutageSchedule::from_tuples(&[(100, 200)])),
             buffer_during_outage: false,
+            ..Default::default()
         };
         let mut channel = SimulatedChannel::new(config);
 
@@ -632,6 +654,7 @@ mod tests {
             jitter_ms: 0,
             outage_schedule: Some(OutageSchedule::from_tuples(&[(100, 200)])),
             buffer_during_outage: true,
+            ..Default::default()
         };
         let mut channel = SimulatedChannel::new(config);
 
@@ -663,6 +686,7 @@ mod tests {
             jitter_ms: 0,
             outage_schedule: Some(OutageSchedule::from_tuples(&[(100, 200)])),
             buffer_during_outage: true,
+            ..Default::default()
         };
         let mut channel = SimulatedChannel::new(config);
 
@@ -696,6 +720,7 @@ mod tests {
             jitter_ms: 0,
             outage_schedule: Some(OutageSchedule::from_tuples(&[(100, 200), (300, 400)])),
             buffer_during_outage: true,
+            ..Default::default()
         };
         let config2 = config1.clone();
 
@@ -726,6 +751,7 @@ mod tests {
             jitter_ms: 0,
             outage_schedule: None,
             buffer_during_outage: false,
+            ..Default::default()
         };
         let mut channel = SimulatedChannel::new(config);
 
@@ -748,6 +774,7 @@ mod tests {
             jitter_ms: 0,
             outage_schedule: Some(OutageSchedule::from_tuples(&[(100, 200), (300, 400)])),
             buffer_during_outage: true,
+            ..Default::default()
         };
         let mut channel = SimulatedChannel::new(config);
 
@@ -1154,6 +1181,7 @@ mod tests {
             jitter_ms: 0,
             outage_schedule: None,
             buffer_during_outage: false,
+            ..Default::default()
         };
         let config2 = config1.clone();
 
@@ -1225,5 +1253,78 @@ mod tests {
             raw_out1, raw_out2,
             "process_datagrams across two identical channels must produce identical output sequences"
         );
+    }
+
+    #[test]
+    fn test_apply_enforces_max_outage_buffer() {
+        let config = ImpairmentConfig::default()
+            .with_outage_schedule(OutageSchedule::from_tuples(&[(100, 300)]))
+            .with_buffer_during_outage(true)
+            .with_max_outage_buffer(3);
+        let mut channel = SimulatedChannel::new(config);
+
+        let outage_packets: Vec<Packet> = (0..10)
+            .map(|i| {
+                Packet::new(
+                    format!("p{}", i),
+                    i,
+                    (110 + i * 5) * 1_000_000,
+                    vec![i as u8],
+                )
+            })
+            .collect();
+        let out_during = channel.apply(outage_packets);
+        assert!(out_during.is_empty());
+        assert_eq!(channel.buffered_count(), 3);
+
+        let release_packets = vec![Packet::new("p10".into(), 10, 350 * 1_000_000, vec![10])];
+        let out_after = channel.apply(release_packets);
+        let ids: Vec<&str> = out_after.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["p0", "p1", "p2", "p10"]);
+        assert_eq!(channel.buffered_count(), 0);
+    }
+
+    #[test]
+    fn test_forward_udp_loop_enforces_max_outage_buffer() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("set timeout");
+        let recv_addr = receiver.local_addr().expect("recv addr");
+
+        let proxy = UdpSocket::bind("127.0.0.1:0").expect("bind proxy");
+        let proxy_addr = proxy.local_addr().expect("proxy addr");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop.clone();
+        let target = recv_addr.to_string();
+
+        let config = ImpairmentConfig::default()
+            .with_outage_schedule(OutageSchedule::from_tuples(&[(0, 200)]))
+            .with_buffer_during_outage(true)
+            .with_max_outage_buffer(3);
+        let mut channel = SimulatedChannel::new(config);
+
+        let proxy_thread = thread::spawn(move || {
+            let _ = channel.forward_udp_loop(&proxy, &target, stop_clone);
+        });
+
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        for i in 0u8..8 {
+            sender.send_to(&[i], proxy_addr).expect("send packet");
+        }
+
+        // Wait until the outage window ends so buffered packets flush.
+        thread::sleep(Duration::from_millis(280));
+        stop.store(true, Ordering::Relaxed);
+        let _ = proxy_thread.join();
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 64];
+        while let Ok((n, _)) = receiver.recv_from(&mut buf) {
+            received.push(buf[..n].to_vec());
+        }
+
+        assert_eq!(received, vec![vec![0], vec![1], vec![2]]);
     }
 }
