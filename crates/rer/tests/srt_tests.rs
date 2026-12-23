@@ -703,6 +703,7 @@ fn test_criterion1_and_2_udp_forwarding_valid_srt_data_packet_sends_exact_bytes_
 version: "1"
 instances:
   - id: "srt-relay-test"
+    mode: "debug"
     streams:
       - id: "s-srt-udp"
         source:
@@ -788,6 +789,7 @@ fn test_criterion3_udp_forwarding_non_srt_or_truncated_datagrams_forwards_unmodi
 version: "1"
 instances:
   - id: "srt-unparsed-test"
+    mode: "debug"
     streams:
       - id: "s-unparsed"
         source:

@@ -45,6 +45,7 @@ fn test_quic_valid_initial_and_short_packets_forwarded_and_emit_diagnostics() {
 version: "1"
 instances:
   - id: "i-quic-valid"
+    mode: "debug"
     streams:
       - id: "s-quic-valid"
         source:

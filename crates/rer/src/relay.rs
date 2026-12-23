@@ -6587,6 +6587,7 @@ mod tests {
 version: "1"
 instances:
   - id: "i1"
+    mode: "debug"
     streams:
       - id: "s-mavlink"
         source:
@@ -6843,6 +6844,7 @@ instances:
 version: "1"
 instances:
   - id: "i1"
+    mode: "debug"
     streams:
       - id: "s-mqtt-valid"
         source:
@@ -7137,6 +7139,7 @@ instances:
 version: "1"
 instances:
   - id: "i1"
+    mode: "debug"
     streams:
       - id: "s-mqtt-local-tx"
         source:
@@ -7228,6 +7231,7 @@ instances:
 version: "1"
 instances:
   - id: "i1"
+    mode: "debug"
     streams:
       - id: "s-kiss-valid"
         source:
@@ -7595,6 +7599,7 @@ instances:
 version: "1"
 instances:
   - id: "i1"
+    mode: "debug"
     streams:
       - id: "s-kiss-tcp"
         source:
@@ -7765,6 +7770,7 @@ instances:
 version: "1"
 instances:
   - id: "i-rtp"
+    mode: "debug"
     streams:
       - id: "s-rtp"
         rtp:
@@ -7972,6 +7978,7 @@ instances:
 version: "1"
 instances:
   - id: "i-modbus"
+    mode: "debug"
     streams:
       - id: "s-modbus-valid"
         source:
@@ -8348,6 +8355,7 @@ instances:
 version: "1"
 instances:
   - id: "i-quic-valid"
+    mode: "debug"
     streams:
       - id: "s-quic-valid"
         source:

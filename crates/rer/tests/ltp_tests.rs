@@ -546,6 +546,7 @@ fn test_udp_forwarding_valid_ltp_segment_sends_byte_identically_and_records_ltp_
 version: "1"
 instances:
   - id: "ltp-relay"
+    mode: "debug"
     streams:
       - id: "s-ltp"
         source:
@@ -629,6 +630,7 @@ fn test_udp_forwarding_non_ltp_traffic_forwards_unmodified_and_records_unparsed_
 version: "1"
 instances:
   - id: "ltp-unparsed-test"
+    mode: "debug"
     streams:
       - id: "s-unparsed"
         source:

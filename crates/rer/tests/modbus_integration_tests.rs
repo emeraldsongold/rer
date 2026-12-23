@@ -24,6 +24,7 @@ fn test_modbus_valid_packet_forwarded_and_emits_diagnostic_event() {
 version: "1"
 instances:
   - id: "i-modbus-valid"
+    mode: "debug"
     streams:
       - id: "s-modbus-valid"
         source:
