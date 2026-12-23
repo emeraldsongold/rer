@@ -418,23 +418,73 @@ items:
       - Unit tests in capture.rs and replay.rs cover short SHBs, TCP data_offset=0, malformed UDP length, and hostname .sock bypass rejection.
     notes: "Implements High-severity capture parser and replay safety fixes from docs/proposals/RER-F-109.md."
 
-  - id: RER-F-125
+  - id: RER-F-125a
     order: 125
     phase: Diagnostics & sim
-    title: Bound simulation memory, eliminate TOCTOU port races, and align DiagnosticBuffer and FaultType scenarios
+    title: Bound simulation memory in SimulatedChannel, TrafficGenerator, and TrafficReceiver
     type: test
     priority: P2
     risk: medium
     autonomy: needs-impl-approval
     depends_on: ["RER-F-124"]
-    spec_refs: ["§8", "§10", "§13", "§17"]
+    spec_refs: ["§13", "§17"]
+    test_profile: standard
+    acceptance:
+      - SimulatedChannel in crates/rer/src/sim/channel.rs enforces a bounded max_outage_buffer in both SimulatedChannel::apply and forward_udp_loop.
+      - TrafficGenerator (crates/rer/src/sim/generator.rs) and TrafficReceiver (crates/rer/src/sim/receiver.rs) compute expected/observed SHA-256 digests incrementally with bounded sequence tracking instead of retaining all packet payloads in memory.
+      - Running cargo test --test traffic_generator_tests --locked passes.
+    notes: "Split from RER-F-125 (#289) after 3 incomplete budget-exhausted runs. Part 1 of 4: simulation memory bounds from docs/proposals/RER-F-109.md."
+
+  - id: RER-F-125b
+    order: 125
+    phase: Diagnostics & sim
+    title: Eliminate TOCTOU port races in sim harness/fault/topology and wire LongDurationConfig::seed
+    type: test
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    depends_on: ["RER-F-124"]
+    spec_refs: ["§13", "§17"]
+    test_profile: standard
+    acceptance:
+      - sim/fault.rs, sim/harness.rs, and sim/topology.rs eliminate ephemeral bind-drop-rebind TOCTOU port races (binding once and passing the bound socket or reserving cleanly without premature drop).
+      - LongDurationRunner::run in crates/rer/src/sim/stability.rs wires LongDurationConfig::seed into deterministic payload generation instead of a constant 0xaa payload.
+      - Running cargo test --test capture_replay_tests --test traffic_generator_tests --locked passes.
+    notes: "Split from RER-F-125 (#289) after 3 incomplete budget-exhausted runs. Part 2 of 4: simulation determinism and TOCTOU port races from docs/proposals/RER-F-109.md."
+
+  - id: RER-F-125c
+    order: 125
+    phase: Diagnostics & sim
+    title: Enforce Production suppression and avoid silent mutex poisoning in DiagnosticBuffer::emit
+    type: bug
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    depends_on: ["RER-F-124"]
+    spec_refs: ["§8", "§10"]
+    test_profile: standard
+    acceptance:
+      - DiagnosticBuffer::emit in crates/rer/src/diagnostics.rs enforces OperationalMode::Production packet-event suppression while preserving health/failure reporting (no DiagnosticEvent struct field changes).
+      - DiagnosticBuffer methods avoid silently masking std::sync::Mutex poisoning without reporting/handling it explicitly, and avoid unnecessary spin-wait contention in emit.
+      - Running cargo test --test diagnostics_tests --locked passes.
+    notes: "Split from RER-F-125 (#289) after 3 incomplete budget-exhausted runs. Part 3 of 4: localized DiagnosticBuffer fix in diagnostics.rs (zero ripple into relay.rs) from docs/proposals/RER-F-109.md."
+
+  - id: RER-F-125d
+    order: 125
+    phase: Diagnostics & sim
+    title: Add SPEC §8/§13 DiagnosticEvent metadata and FaultType scenarios (Duplicate, SlowWriter, UnavailableDestination)
+    type: test
+    priority: P2
+    risk: medium
+    autonomy: needs-impl-approval
+    depends_on: ["RER-F-125c"]
+    spec_refs: ["§8", "§13", "§17"]
     test_profile: full
     acceptance:
-      - SimulatedChannel in crates/rer/src/sim/channel.rs enforces a bounded max_outage_buffer, and TrafficGenerator/TrafficReceiver compute expected/observed SHA-256 digests incrementally with bounded sequence lists instead of retaining all packet payloads in memory.
-      - sim/fault.rs, sim/harness.rs, and sim/topology.rs eliminate ephemeral bind-drop-rebind TOCTOU port races and wire LongDurationConfig::seed into deterministic payload generation.
-      - DiagnosticBuffer::emit in crates/rer/src/diagnostics.rs enforces OperationalMode::Production packet-event suppression (while preserving health/failure reporting), avoids poisoning silent masks, and adds missing SPEC §8/§13 diagnostic metadata and FaultType scenarios (Duplicate, SlowWriter, UnavailableDestination).
+      - DiagnosticStage and DiagnosticEvent in crates/rer/src/diagnostics.rs (and callers such as relay.rs) add missing SPEC §8/§13 metadata fields (instance_id, logical_interface, test_run_id, and stages 1/7/8 where applicable).
+      - FaultType in crates/rer/src/sim/fault.rs adds Duplicate, SlowWriter, and UnavailableDestination scenarios with unit/integration coverage.
       - Running cargo test --test diagnostics_tests --test capture_replay_tests --test traffic_generator_tests --locked passes.
-    notes: "Implements bounded simulation, determinism, and SPEC §8/§10/§13 alignment from docs/proposals/RER-F-109.md."
+    notes: "Split from RER-F-125 (#289) after 3 incomplete budget-exhausted runs. Part 4 of 4: isolates the DiagnosticEvent struct ripple and new FaultType scenarios from docs/proposals/RER-F-109.md."
 
   - id: RER-F-126
     order: 126
