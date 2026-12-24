@@ -109,6 +109,34 @@ impl fmt::Display for DiagnosticStage {
     }
 }
 
+impl DiagnosticStage {
+    /// Returns `true` for per-packet lifecycle and passive inspection stages that
+    /// are suppressed in `OperationalMode::Production`.
+    ///
+    /// Drops, failures, and health transitions are always preserved regardless of mode.
+    #[must_use]
+    pub const fn is_packet_event(self) -> bool {
+        match self {
+            Self::Dropped | Self::Failure | Self::HealthTransition => false,
+            Self::Received
+            | Self::Accepted
+            | Self::RoutedOrQueued
+            | Self::SendAttempted
+            | Self::SendSucceeded
+            | Self::BundleInspection
+            | Self::LtpInspection
+            | Self::SrtInspection
+            | Self::MavlinkInspection
+            | Self::MqttInspection
+            | Self::KissInspection
+            | Self::RtpInspection
+            | Self::ModbusInspection
+            | Self::Dnp3Inspection
+            | Self::QuicInspection => true,
+        }
+    }
+}
+
 impl FromStr for DiagnosticStage {
     type Err = String;
 
@@ -4975,6 +5003,21 @@ impl From<DiagnosticSnapshot> for (Vec<DiagnosticEvent>, u64) {
     }
 }
 
+fn recover_poisoned_mutex<'a, T>(
+    mutex_name: &str,
+    err: std::sync::PoisonError<MutexGuard<'a, T>>,
+) -> MutexGuard<'a, T> {
+    eprintln!("Warning: diagnostic mutex '{mutex_name}' was poisoned; recovering inner state");
+    err.into_inner()
+}
+
+fn lock_unpoisoned<'a, T>(mutex: &'a Mutex<T>, mutex_name: &str) -> MutexGuard<'a, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(err) => recover_poisoned_mutex(mutex_name, err),
+    }
+}
+
 /// Bounded, non-blocking diagnostic event buffer (SPEC §8, §10).
 ///
 /// Ensures emitting diagnostic events never blocks packet forwarding threads.
@@ -5048,14 +5091,12 @@ impl DiagnosticBuffer {
     /// Returns the active test state manager, if configured.
     #[must_use]
     pub fn test_state(&self) -> Option<Arc<DiagnosticTestState>> {
-        self.test_state.lock().ok().and_then(|g| g.clone())
+        lock_unpoisoned(&self.test_state, "DiagnosticBuffer::test_state").clone()
     }
 
     /// Sets or replaces the operational test state manager.
     pub fn set_test_state(&self, state: Arc<DiagnosticTestState>) {
-        if let Ok(mut g) = self.test_state.lock() {
-            *g = Some(state);
-        }
+        *lock_unpoisoned(&self.test_state, "DiagnosticBuffer::test_state") = Some(state);
     }
 
     /// Returns the current operational mode (checking test expiry/bounds).
@@ -5104,7 +5145,9 @@ impl DiagnosticBuffer {
     /// Current number of events stored in the buffer.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.lock().map_or(0, |g| g.events.len())
+        lock_unpoisoned(&self.inner, "DiagnosticBuffer::inner")
+            .events
+            .len()
     }
 
     /// True if buffer currently contains zero events.
@@ -5116,7 +5159,7 @@ impl DiagnosticBuffer {
     /// Configured buffer capacity.
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.inner.lock().map_or(0, |g| g.capacity)
+        lock_unpoisoned(&self.inner, "DiagnosticBuffer::inner").capacity
     }
 
     /// Reference to injected clock.
@@ -5127,12 +5170,22 @@ impl DiagnosticBuffer {
 
     /// Acquires buffer lock directly for testing lock contention.
     pub fn hold_lock(&self) -> MutexGuard<'_, DiagnosticBufferInner> {
-        self.inner.lock().unwrap()
+        lock_unpoisoned(&self.inner, "DiagnosticBuffer::inner")
     }
 
     /// Alias for `hold_lock` for internal test use.
     pub fn lock_internal(&self) -> MutexGuard<'_, DiagnosticBufferInner> {
         self.hold_lock()
+    }
+
+    fn try_lock_inner(&self) -> Option<MutexGuard<'_, DiagnosticBufferInner>> {
+        match self.inner.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => {
+                Some(recover_poisoned_mutex("DiagnosticBuffer::inner", err))
+            }
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     fn push_event_locked(&self, inner: &mut DiagnosticBufferInner, event: DiagnosticEvent) -> bool {
@@ -5167,11 +5220,25 @@ impl DiagnosticBuffer {
     /// If a per-second rate limit is exceeded, it returns immediately with `false`
     /// and increments the dropped count.
     /// If the buffer is full, the oldest event is overwritten and the dropped count is incremented.
+    /// When an operational mode state is attached and resolves to `OperationalMode::Production`,
+    /// per-packet lifecycle and inspection events are suppressed without incrementing the dropped
+    /// count, while drops, failures, and health transitions are preserved.
     pub fn emit(&self, event: impl Into<DiagnosticEvent>) -> bool {
         let mut event = event.into();
         let mut pending_event = None;
         if let Some(ts) = self.test_state() {
-            if ts.current_mode() == OperationalMode::Test {
+            let mode = ts.current_mode();
+            if mode == OperationalMode::Production && event.stage.is_packet_event() {
+                if let Some(end_ev) = ts.take_pending_end_event() {
+                    let Some(mut inner) = self.try_lock_inner() else {
+                        self.dropped_count.fetch_add(1, Ordering::SeqCst);
+                        return false;
+                    };
+                    self.push_event_locked(&mut inner, end_ev);
+                }
+                return false;
+            }
+            if mode == OperationalMode::Test {
                 if let Some(corr) = ts.on_event_recorded() {
                     if event.correlation_id.is_none() {
                         event.correlation_id = Some(corr);
@@ -5181,15 +5248,7 @@ impl DiagnosticBuffer {
             pending_event = ts.take_pending_end_event();
         }
 
-        let mut inner_guard = None;
-        for _ in 0..256 {
-            if let Ok(guard) = self.inner.try_lock() {
-                inner_guard = Some(guard);
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        let Some(mut inner) = inner_guard else {
+        let Some(mut inner) = self.try_lock_inner() else {
             self.dropped_count.fetch_add(1, Ordering::SeqCst);
             return false;
         };
@@ -5400,20 +5459,18 @@ impl DiagnosticBuffer {
 
     /// Returns a snapshot of events in arrival order along with dropped event counter.
     pub fn snapshot(&self) -> DiagnosticSnapshot {
-        if let Some(ts) = self.test_state() {
+        let pending_end_event = self.test_state().and_then(|ts| {
             let _ = ts.current_mode();
-            if let Some(end_ev) = ts.take_pending_end_event() {
-                if let Ok(mut inner) = self.inner.lock() {
-                    self.push_event_locked(&mut inner, end_ev);
-                }
-            }
-        }
+            ts.take_pending_end_event()
+        });
 
-        let events = self
-            .inner
-            .lock()
-            .map(|g| g.events.iter().cloned().collect())
-            .unwrap_or_default();
+        let mut inner = lock_unpoisoned(&self.inner, "DiagnosticBuffer::inner");
+        if let Some(end_ev) = pending_end_event {
+            self.push_event_locked(&mut inner, end_ev);
+        }
+        let events = inner.events.iter().cloned().collect();
+        drop(inner);
+
         let dropped_count = self.dropped_count.load(Ordering::SeqCst);
         DiagnosticSnapshot::new(events, dropped_count)
     }
@@ -5426,19 +5483,19 @@ impl DiagnosticBuffer {
 
     /// Clears all events from buffer while preserving dropped count.
     pub fn clear(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.events.clear();
-        }
+        lock_unpoisoned(&self.inner, "DiagnosticBuffer::inner")
+            .events
+            .clear();
     }
 
     /// Resets all events and the dropped counter.
     pub fn reset(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.events.clear();
-            if let Some(ref mut limiter) = inner.rate_limiter {
-                limiter.reset();
-            }
+        let mut inner = lock_unpoisoned(&self.inner, "DiagnosticBuffer::inner");
+        inner.events.clear();
+        if let Some(ref mut limiter) = inner.rate_limiter {
+            limiter.reset();
         }
+        drop(inner);
         self.dropped_count.store(0, Ordering::SeqCst);
     }
 }

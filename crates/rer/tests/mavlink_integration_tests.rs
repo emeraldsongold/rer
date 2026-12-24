@@ -247,6 +247,7 @@ fn test_forward_udp_mavlink_inspection_exact_bytes_and_metadata_events() {
 version: "1"
 instances:
   - id: "i1"
+    mode: "debug"
     streams:
       - id: "s-mavlink-inspect"
         source:

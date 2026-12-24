@@ -1052,3 +1052,165 @@ instance:
 
     relay.stop();
 }
+
+#[test]
+fn test_emit_enforces_production_suppression_and_preserves_health_failure_drop() {
+    use rer::diagnostics::DiagnosticTestState;
+
+    let clock = Arc::new(ManualClock::new(100, 200));
+    let buffer = DiagnosticBuffer::with_clock(32, clock.clone());
+    let state = Arc::new(DiagnosticTestState::new(
+        "inst-prod-direct",
+        OperationalMode::Production,
+        None,
+        None,
+        None,
+        Some(OperationalMode::Production),
+        clock.clone(),
+    ));
+    buffer.set_test_state(state);
+
+    let packet_stages = [
+        DiagnosticStage::Received,
+        DiagnosticStage::Accepted,
+        DiagnosticStage::RoutedOrQueued,
+        DiagnosticStage::SendAttempted,
+        DiagnosticStage::SendSucceeded,
+        DiagnosticStage::BundleInspection,
+        DiagnosticStage::LtpInspection,
+        DiagnosticStage::SrtInspection,
+        DiagnosticStage::MavlinkInspection,
+        DiagnosticStage::MqttInspection,
+        DiagnosticStage::KissInspection,
+        DiagnosticStage::RtpInspection,
+        DiagnosticStage::ModbusInspection,
+        DiagnosticStage::Dnp3Inspection,
+        DiagnosticStage::QuicInspection,
+    ];
+
+    for stage in packet_stages {
+        assert!(
+            stage.is_packet_event(),
+            "{stage:?} should be a packet event"
+        );
+        let ev = buffer.create_event("s-prod", stage, TransportType::Udp, 64);
+        assert!(
+            !buffer.emit(ev),
+            "Production mode must suppress {stage:?} in DiagnosticBuffer::emit"
+        );
+    }
+
+    assert_eq!(buffer.len(), 0);
+    assert_eq!(
+        buffer.dropped_count(),
+        0,
+        "Suppressed production packet events must not increment dropped_count"
+    );
+
+    let preserved_stages = [
+        DiagnosticStage::Dropped,
+        DiagnosticStage::Failure,
+        DiagnosticStage::HealthTransition,
+    ];
+    for stage in preserved_stages {
+        assert!(
+            !stage.is_packet_event(),
+            "{stage:?} must not be classified as a packet event"
+        );
+        let ev = buffer
+            .create_event("s-prod", stage, TransportType::Udp, 0)
+            .with_reason("preserved in production");
+        assert!(
+            buffer.emit(ev),
+            "Production mode must preserve {stage:?} in DiagnosticBuffer::emit"
+        );
+    }
+
+    let snap = buffer.snapshot();
+    assert_eq!(snap.events.len(), 3);
+    assert_eq!(snap.dropped_count, 0);
+    assert_eq!(snap.events[0].stage, DiagnosticStage::Dropped);
+    assert_eq!(snap.events[1].stage, DiagnosticStage::Failure);
+    assert_eq!(snap.events[2].stage, DiagnosticStage::HealthTransition);
+}
+
+#[test]
+fn test_emit_suppresses_packet_events_after_test_expiry_and_records_end_event() {
+    use rer::diagnostics::DiagnosticTestState;
+
+    let clock = Arc::new(ManualClock::new(1_000, 1_000));
+    let buffer = DiagnosticBuffer::with_clock(16, clock.clone());
+    let state = Arc::new(DiagnosticTestState::new(
+        "inst-expire-direct",
+        OperationalMode::Test,
+        Some("corr-1".to_string()),
+        Some(10),
+        None,
+        Some(OperationalMode::Production),
+        clock.clone(),
+    ));
+    buffer.set_test_state(state);
+
+    // Active test run allows packet event
+    let ev1 = buffer.create_event("s-1", DiagnosticStage::Received, TransportType::Udp, 32);
+    assert!(buffer.emit(ev1));
+    assert_eq!(buffer.len(), 1);
+
+    // Advance past expiry -> reverts to Production
+    clock.advance_secs(11);
+
+    // Next packet event is suppressed, but the pending HealthTransition end event is recorded
+    let ev2 = buffer.create_event("s-1", DiagnosticStage::Received, TransportType::Udp, 64);
+    assert!(!buffer.emit(ev2));
+    assert_eq!(buffer.dropped_count(), 0);
+
+    let snap = buffer.snapshot();
+    assert_eq!(snap.events.len(), 2);
+    assert_eq!(snap.events[0].stage, DiagnosticStage::Received);
+    assert_eq!(snap.events[0].correlation_id.as_deref(), Some("corr-1"));
+    assert_eq!(snap.events[1].stage, DiagnosticStage::HealthTransition);
+    assert!(snap.events[1]
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.contains("duration bound")));
+}
+
+#[test]
+fn test_diagnostic_buffer_recovers_from_poisoned_mutex() {
+    let clock = Arc::new(ManualClock::new(0, 0));
+    let buffer = DiagnosticBuffer::with_clock(8, clock);
+
+    let pre = buffer.create_event("s-pre", DiagnosticStage::Failure, TransportType::Udp, 10);
+    assert!(buffer.emit(pre));
+
+    // Deliberately poison the inner mutex on a separate thread
+    let poisoned_buf = buffer.clone();
+    let handle = thread::spawn(move || {
+        let _guard = poisoned_buf.hold_lock();
+        panic!("intentional panic to poison DiagnosticBuffer::inner");
+    });
+    assert!(handle.join().is_err());
+
+    // Methods must explicitly recover rather than silently returning 0/empty or dropping
+    assert_eq!(buffer.capacity(), 8);
+    assert_eq!(buffer.len(), 1);
+
+    let post = buffer.create_event(
+        "s-post",
+        DiagnosticStage::HealthTransition,
+        TransportType::Udp,
+        20,
+    );
+    assert!(buffer.emit(post));
+
+    let snap = buffer.snapshot();
+    assert_eq!(snap.events.len(), 2);
+    assert_eq!(snap.events[0].stream_id, "s-pre");
+    assert_eq!(snap.events[1].stream_id, "s-post");
+
+    buffer.clear();
+    assert_eq!(buffer.len(), 0);
+
+    buffer.reset();
+    assert_eq!(buffer.dropped_count(), 0);
+}

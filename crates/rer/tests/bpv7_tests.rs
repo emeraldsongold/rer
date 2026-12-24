@@ -439,6 +439,7 @@ fn test_udp_forwarding_valid_bpv7_bundle_sends_exact_payload_unmodified() {
 version: "1"
 instances:
   - id: "relay-udp-bpv7"
+    mode: "debug"
     streams:
       - id: "s-bpv7-udp"
         source:
@@ -544,6 +545,7 @@ fn test_tcp_forwarding_bpv7_bundle_records_bundle_inspection_with_eids_and_forwa
 version: "1"
 instances:
   - id: "relay-tcp-bpv7"
+    mode: "debug"
     streams:
       - id: "s-bpv7-tcp"
         source:
@@ -625,6 +627,7 @@ fn test_relay_stream_malformed_cbor_and_non_bpv7_traffic_forwards_unmodified_wit
 version: "1"
 instances:
   - id: "relay-unparsed-traffic"
+    mode: "debug"
     streams:
       - id: "s-unparsed"
         source:
@@ -840,6 +843,7 @@ fn test_bpv7_inspection_extract_eids_false_omits_eids() {
 version: "1"
 instances:
   - id: "relay-no-eids"
+    mode: "debug"
     streams:
       - id: "s-no-eids"
         source:

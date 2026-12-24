@@ -24,6 +24,7 @@ fn test_kiss_ax25_valid_packet_forwarded_and_emits_diagnostic_event() {
 version: "1"
 instances:
   - id: "i-kiss-valid"
+    mode: "debug"
     streams:
       - id: "s-kiss-valid"
         source:

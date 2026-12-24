@@ -51,6 +51,7 @@ fn test_mqtt_forwarding_valid_packet_preserves_payload_and_records_type_and_qos(
 version: "1"
 instances:
   - id: "i1"
+    mode: "debug"
     streams:
       - id: "s-mqtt-fwd"
         source:
@@ -447,6 +448,7 @@ fn test_mqtt_local_transmission_records_send_succeeded_not_downstream_broker_rec
 version: "1"
 instances:
   - id: "i1"
+    mode: "debug"
     streams:
       - id: "s-mqtt-sendsucceeded"
         source:
@@ -536,6 +538,7 @@ fn test_tcp_to_tcp_mqtt_stream_forwarding_integration() {
 version: "1"
 instances:
   - id: "i1"
+    mode: "debug"
     streams:
       - id: "s-tcp-mqtt"
         source:

@@ -24,6 +24,7 @@ fn test_dnp3_valid_packet_forwarded_and_emits_diagnostic_event() {
 version: "1"
 instances:
   - id: "i-dnp3-valid"
+    mode: "debug"
     streams:
       - id: "s-dnp3-valid"
         source:
