@@ -3181,6 +3181,14 @@ impl Drop for ReceiverDoneGuard {
     }
 }
 
+/// Pre-bound ingress socket for a stream, eliminating bind-drop-rebind TOCTOU port races.
+pub enum PreboundSocket {
+    /// Pre-bound UDP ingress socket.
+    Udp(UdpSocket),
+    /// Pre-bound TCP listener socket.
+    Tcp(TcpListener),
+}
+
 /// Active forwarding runner for a single stream (UDP or TCP).
 pub struct StreamRunner {
     pub stream_id: String,
@@ -3243,6 +3251,29 @@ impl StreamRunner {
         shutdown_flag: Arc<AtomicBool>,
         stream_prefix: &str,
         event_buffer: DiagnosticBuffer,
+    ) -> io::Result<Self> {
+        Self::start_with_buffer_and_socket(
+            stream,
+            instance,
+            shutdown_flag,
+            stream_prefix,
+            event_buffer,
+            None,
+        )
+    }
+
+    /// Starts forwarding for a single stream using an optional pre-bound ingress socket.
+    ///
+    /// # Errors
+    /// Returns an error if the source socket cannot be bound or configured, or if the
+    /// supplied pre-bound socket does not match the stream's configured source transport.
+    pub fn start_with_buffer_and_socket(
+        stream: &StreamConfig,
+        instance: &InstanceConfig,
+        shutdown_flag: Arc<AtomicBool>,
+        stream_prefix: &str,
+        event_buffer: DiagnosticBuffer,
+        prebound_socket: Option<PreboundSocket>,
     ) -> io::Result<Self> {
         let stream_id = stream.id.clone();
         let stats = Arc::new(StreamStats::default());
@@ -3346,20 +3377,33 @@ impl StreamRunner {
         // -------------------------------------------------------------------
         match stream.source.transport {
             TransportType::Udp => {
-                let bind_addr =
-                    resolve_endpoint_with_context(&stream.source.address, Some(&source_path))?;
-                let iface = stream
-                    .source
-                    .multicast
-                    .as_ref()
-                    .and_then(|m| m.interface.as_deref())
-                    .or_else(|| {
-                        stream
+                let recv_socket = match prebound_socket {
+                    Some(PreboundSocket::Udp(s)) => s,
+                    Some(PreboundSocket::Tcp(_)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("{source_path}: expected pre-bound UDP socket for UDP source"),
+                        ));
+                    }
+                    None => {
+                        let bind_addr = resolve_endpoint_with_context(
+                            &stream.source.address,
+                            Some(&source_path),
+                        )?;
+                        let iface = stream
+                            .source
                             .multicast
                             .as_ref()
                             .and_then(|m| m.interface.as_deref())
-                    });
-                let recv_socket = bind_multicast_udp_socket(bind_addr, iface)?;
+                            .or_else(|| {
+                                stream
+                                    .multicast
+                                    .as_ref()
+                                    .and_then(|m| m.interface.as_deref())
+                            });
+                        bind_multicast_udp_socket(bind_addr, iface)?
+                    }
+                };
                 recv_socket.set_read_timeout(Some(Duration::from_millis(100)))?;
 
                 let recv_stream_id = stream_id.clone();
@@ -3946,11 +3990,24 @@ impl StreamRunner {
 
                 match mode_con {
                     ConnectionMode::Listen => {
-                        let bind_addr = resolve_endpoint_with_context(
-                            &stream.source.address,
-                            Some(&source_path),
-                        )?;
-                        let listener = bind_tcp_listener(bind_addr)?;
+                        let listener = match prebound_socket {
+                            Some(PreboundSocket::Tcp(l)) => l,
+                            Some(PreboundSocket::Udp(_)) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "{source_path}: expected pre-bound TCP listener for TCP source"
+                                    ),
+                                ));
+                            }
+                            None => {
+                                let bind_addr = resolve_endpoint_with_context(
+                                    &stream.source.address,
+                                    Some(&source_path),
+                                )?;
+                                bind_tcp_listener(bind_addr)?
+                            }
+                        };
                         listener.set_nonblocking(true)?;
 
                         let recv_handle = thread::spawn(move || {
@@ -6086,6 +6143,20 @@ impl Relay {
     /// # Errors
     /// Returns an error if any stream fails to bind its listening socket.
     pub fn start_with_buffer(config: &Config, event_buffer: DiagnosticBuffer) -> io::Result<Self> {
+        Self::start_with_sockets(config, event_buffer, std::collections::HashMap::new())
+    }
+
+    /// Starts all forwarding streams with a designated diagnostic event buffer and
+    /// optional pre-bound ingress sockets keyed by stream ID.
+    ///
+    /// # Errors
+    /// Returns an error if any stream fails to bind its listening socket or if a
+    /// supplied pre-bound socket does not match the stream's source transport.
+    pub fn start_with_sockets(
+        config: &Config,
+        event_buffer: DiagnosticBuffer,
+        mut prebound_sockets: std::collections::HashMap<String, PreboundSocket>,
+    ) -> io::Result<Self> {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let mut stream_runners = Vec::new();
         let mut logical_interfaces = Vec::new();
@@ -6117,12 +6188,14 @@ impl Relay {
             }
             for (s_idx, stream) in inst.streams.iter().enumerate() {
                 let stream_prefix = format!("{inst_prefix}.streams[{s_idx}]");
-                let runner = StreamRunner::start_with_buffer(
+                let socket = prebound_sockets.remove(&stream.id);
+                let runner = StreamRunner::start_with_buffer_and_socket(
                     stream,
                     inst,
                     Arc::clone(&shutdown_flag),
                     &stream_prefix,
                     event_buffer.clone(),
+                    socket,
                 )?;
                 stream_runners.push(runner);
             }

@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::relay::Relay;
 
+use super::generator::SplitMix64;
+
 /// Returns current resident set size (RSS) in bytes for the active process.
 pub fn current_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
@@ -221,7 +223,8 @@ instances:
 
         let mut total_sent = 0u64;
         let mut next_sample = Instant::now() + config.sample_interval;
-        let payload = vec![0xaa; config.packet_size];
+        let mut prng = SplitMix64::new(config.seed);
+        let mut payload = vec![0u8; config.packet_size];
 
         let delay_between_packets = if config.packet_rate > 0.0 {
             Some(Duration::from_secs_f64(1.0 / config.packet_rate))
@@ -230,6 +233,7 @@ instances:
         };
 
         while start_time.elapsed() < config.duration {
+            prng.fill_bytes(&mut payload);
             let _ = sender_socket.send_to(&payload, &relay_dest);
             total_sent += 1;
 

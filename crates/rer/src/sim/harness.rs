@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::{TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +9,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, DropPolicy, TransportType};
-use crate::relay::Relay;
+use crate::diagnostics::DiagnosticBuffer;
+use crate::relay::{PreboundSocket, Relay};
 
 use super::channel::{ImpairmentConfig, SimulatedChannel};
 use super::generator::{GeneratorConfig, TrafficGenerator};
@@ -145,18 +147,16 @@ impl SimulationHarness {
         let relay_instance: Option<Relay>;
 
         if config.use_relay {
-            let relay_listen_port = match config.source_transport {
+            let (relay_listen_port, prebound_socket) = match config.source_transport {
                 TransportType::Udp => {
                     let s = UdpSocket::bind("127.0.0.1:0")?;
                     let port = s.local_addr()?.port();
-                    drop(s);
-                    port
+                    (port, PreboundSocket::Udp(s))
                 }
                 TransportType::Tcp => {
                     let l = TcpListener::bind("127.0.0.1:0")?;
                     let port = l.local_addr()?.port();
-                    drop(l);
-                    port
+                    (port, PreboundSocket::Tcp(l))
                 }
             };
 
@@ -244,8 +244,10 @@ instances:
             let relay_cfg = Config::from_yaml_str(&yaml)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{:?}", e)))?;
 
+            let mut sockets = HashMap::new();
+            sockets.insert("sim-stream".to_string(), prebound_socket);
             relay_instance = Some(
-                Relay::start(&relay_cfg)
+                Relay::start_with_sockets(&relay_cfg, DiagnosticBuffer::new(1024), sockets)
                     .map_err(|e| io::Error::other(format!("failed to start relay: {}", e)))?,
             );
 

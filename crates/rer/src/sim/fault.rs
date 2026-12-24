@@ -4,6 +4,7 @@
 //! suite: packet loss, transmission delay, latency jitter, reordering,
 //! disconnection/reconnection, slow readers, queue saturation, and relay restart.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +15,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, DropPolicy};
-use crate::relay::Relay;
+use crate::diagnostics::DiagnosticBuffer;
+use crate::relay::{PreboundSocket, Relay};
 
 use super::channel::{ImpairmentConfig, SimulatedChannel};
 use super::generator::{GeneratorConfig, TrafficGenerator};
@@ -422,10 +424,8 @@ impl FaultInjectionRunner {
             l.local_addr()?.port()
         }; // Port is bound then dropped so destination is initially down
 
-        let relay_port = {
-            let s = UdpSocket::bind("127.0.0.1:0")?;
-            s.local_addr()?.port()
-        };
+        let relay_socket = UdpSocket::bind("127.0.0.1:0")?;
+        let relay_port = relay_socket.local_addr()?.port();
 
         let yaml = format!(
             r#"
@@ -445,7 +445,9 @@ instances:
 
         let cfg = Config::from_yaml_str(&yaml)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{:?}", e)))?;
-        let relay = Relay::start(&cfg)
+        let mut sockets = HashMap::new();
+        sockets.insert("disc-stream".to_string(), PreboundSocket::Udp(relay_socket));
+        let relay = Relay::start_with_sockets(&cfg, DiagnosticBuffer::new(1024), sockets)
             .map_err(|e| io::Error::other(format!("relay start error: {}", e)))?;
 
         // Send packets during initial disconnect
@@ -514,10 +516,8 @@ instances:
         let dest_listener = TcpListener::bind("127.0.0.1:0")?;
         let dest_port = dest_listener.local_addr()?.port();
 
-        let relay_port = {
-            let s = UdpSocket::bind("127.0.0.1:0")?;
-            s.local_addr()?.port()
-        };
+        let relay_socket = UdpSocket::bind("127.0.0.1:0")?;
+        let relay_port = relay_socket.local_addr()?.port();
 
         let yaml = format!(
             r#"
@@ -540,7 +540,9 @@ instances:
 
         let cfg = Config::from_yaml_str(&yaml)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{:?}", e)))?;
-        let relay = Relay::start(&cfg)
+        let mut sockets = HashMap::new();
+        sockets.insert("slow-stream".to_string(), PreboundSocket::Udp(relay_socket));
+        let relay = Relay::start_with_sockets(&cfg, DiagnosticBuffer::new(1024), sockets)
             .map_err(|e| io::Error::other(format!("relay start error: {}", e)))?;
 
         let (mut slow_stream, _) = dest_listener.accept()?;
@@ -619,7 +621,6 @@ instances:
 
         let relay_socket = UdpSocket::bind("127.0.0.1:0")?;
         let relay_port = relay_socket.local_addr()?.port();
-        drop(relay_socket);
 
         let policy_str = match policy {
             DropPolicy::DropOldest => "drop_oldest",
@@ -648,7 +649,9 @@ instances:
 
         let cfg = Config::from_yaml_str(&yaml)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{:?}", e)))?;
-        let relay = Relay::start(&cfg)
+        let mut sockets = HashMap::new();
+        sockets.insert("sat-stream".to_string(), PreboundSocket::Udp(relay_socket));
+        let relay = Relay::start_with_sockets(&cfg, DiagnosticBuffer::new(1024), sockets)
             .map_err(|e| io::Error::other(format!("relay start error: {}", e)))?;
 
         // Hold the forwarder back until sender finishes emitting count packets
@@ -750,7 +753,6 @@ instances:
 
         let relay_socket = UdpSocket::bind("127.0.0.1:0")?;
         let relay_port = relay_socket.local_addr()?.port();
-        drop(relay_socket);
 
         let yaml = format!(
             r#"
@@ -771,8 +773,13 @@ instances:
         let cfg = Config::from_yaml_str(&yaml)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{:?}", e)))?;
 
-        // 1. Start initial relay instance
-        let relay1 = Relay::start(&cfg)
+        // 1. Start initial relay instance using the pre-bound socket
+        let mut sockets = HashMap::new();
+        sockets.insert(
+            "restart-stream".to_string(),
+            PreboundSocket::Udp(relay_socket),
+        );
+        let relay1 = Relay::start_with_sockets(&cfg, DiagnosticBuffer::new(1024), sockets)
             .map_err(|e| io::Error::other(format!("relay 1 start error: {}", e)))?;
 
         let sender = UdpSocket::bind("127.0.0.1:0")?;
