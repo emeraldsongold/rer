@@ -13,22 +13,53 @@ use rer::sim::{
 #[test]
 fn test_fault_injection_scenarios_catalog_and_validation() {
     let all_scenarios = FaultType::all();
-    assert_eq!(all_scenarios.len(), 8);
+    assert_eq!(all_scenarios.len(), 11);
 
     let expected_names = [
         "loss",
         "delay",
         "jitter",
         "reorder",
+        "duplicate",
         "disconnect",
         "slow-reader",
+        "slow-writer",
         "saturation",
         "restart",
+        "unavailable-destination",
     ];
 
     for (scen, expected) in all_scenarios.iter().zip(expected_names.iter()) {
         assert_eq!(scen.as_str(), *expected);
     }
+}
+
+#[test]
+fn test_fault_injection_duplicate() {
+    let res = FaultInjectionRunner::run(FaultType::Duplicate).expect("run duplicate scenario");
+    assert!(res.passed, "Duplicate scenario details: {}", res.details);
+    assert_eq!(res.scenario, FaultType::Duplicate);
+    assert!(res.fault_events_count > 0);
+}
+
+#[test]
+fn test_fault_injection_slow_writer() {
+    let res = FaultInjectionRunner::run(FaultType::SlowWriter).expect("run slow writer scenario");
+    assert!(res.passed, "SlowWriter scenario details: {}", res.details);
+    assert_eq!(res.scenario, FaultType::SlowWriter);
+}
+
+#[test]
+fn test_fault_injection_unavailable_destination() {
+    let res = FaultInjectionRunner::run(FaultType::UnavailableDestination)
+        .expect("run unavailable destination scenario");
+    assert!(
+        res.passed,
+        "UnavailableDestination scenario details: {}",
+        res.details
+    );
+    assert_eq!(res.scenario, FaultType::UnavailableDestination);
+    assert!(res.fault_events_count > 0);
 }
 
 #[test]
