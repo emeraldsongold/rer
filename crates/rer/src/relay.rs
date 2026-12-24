@@ -610,6 +610,18 @@ pub struct StreamStatsSnapshot {
     pub validation_errors: u64,
 }
 
+fn attach_stream_metadata(
+    mut ev: DiagnosticEvent,
+    instance_id: &str,
+    logical_interface: Option<&str>,
+) -> DiagnosticEvent {
+    ev = ev.with_instance_id(instance_id);
+    if let Some(iface) = logical_interface {
+        ev = ev.with_logical_interface(iface);
+    }
+    ev
+}
+
 /// Connection manager for a TCP destination supporting reconnection with backoff and timeouts.
 struct TcpDestinationConnection {
     address: String,
@@ -3980,7 +3992,7 @@ impl StreamRunner {
                                     "[stream {}] Socket receive error: {}",
                                     recv_stream_id, e
                                 );
-                                recv_event_buffer.emit(
+                                recv_event_buffer.emit(attach_stream_metadata(
                                     DiagnosticEvent::new(
                                         recv_event_buffer.clock().monotonic_nanos(),
                                         recv_event_buffer.clock().wall_clock_nanos(),
@@ -3990,7 +4002,9 @@ impl StreamRunner {
                                         0,
                                     )
                                     .with_reason(format!("Socket receive error: {e}")),
-                                );
+                                    recv_instance_id.as_str(),
+                                    recv_logical_interface.as_deref(),
+                                ));
                             }
                         }
                     }
@@ -4074,7 +4088,7 @@ impl StreamRunner {
                                                 "[stream {}] Rejected TCP client {}: max_tcp_clients ({}) reached",
                                                 recv_stream_id, src_endpoint, max_tcp_clients
                                             );
-                                            recv_event_buffer.emit(
+                                            recv_event_buffer.emit(attach_stream_metadata(
                                                 DiagnosticEvent::new(
                                                     recv_event_buffer.clock().monotonic_nanos(),
                                                     recv_event_buffer.clock().wall_clock_nanos(),
@@ -4087,7 +4101,9 @@ impl StreamRunner {
                                                 .with_reason(format!(
                                                     "TCP client rejected: max_tcp_clients ({max_tcp_clients}) reached"
                                                 )),
-                                            );
+                                                recv_instance_id.as_str(),
+                                                recv_logical_interface.as_deref(),
+                                            ));
                                             drop(client_stream);
                                             continue;
                                         }
@@ -4679,7 +4695,7 @@ impl StreamRunner {
                                                         cl_stats
                                                             .drops_oversized
                                                             .fetch_add(1, Ordering::Relaxed);
-                                                        cl_event_buffer.emit(
+                                                        cl_event_buffer.emit(attach_stream_metadata(
                                                             DiagnosticEvent::new(
                                                                 cl_event_buffer.clock().monotonic_nanos(),
                                                                 cl_event_buffer.clock().wall_clock_nanos(),
@@ -4693,7 +4709,9 @@ impl StreamRunner {
                                                             .with_reason(format!(
                                                                 "Dropped oversized frame (> max {max_packet_size})"
                                                             )),
-                                                        );
+                                                            cl_instance_id.as_str(),
+                                                            cl_logical_interface.as_deref(),
+                                                        ));
                                                         break;
                                                     }
                                                     Err(e) => {
@@ -4701,22 +4719,26 @@ impl StreamRunner {
                                                             .socket_errors
                                                             .fetch_add(1, Ordering::Relaxed);
                                                         cl_event_buffer.emit(
-                                                            DiagnosticEvent::new(
-                                                                cl_event_buffer
-                                                                    .clock()
-                                                                    .monotonic_nanos(),
-                                                                cl_event_buffer
-                                                                    .clock()
-                                                                    .wall_clock_nanos(),
-                                                                &cl_stream_id,
-                                                                DiagnosticStage::Failure,
-                                                                TransportType::Tcp,
-                                                                0,
-                                                            )
-                                                            .with_source(&src_endpoint)
-                                                            .with_reason(format!(
-                                                                "TCP frame read error: {e}"
-                                                            )),
+                                                            attach_stream_metadata(
+                                                                DiagnosticEvent::new(
+                                                                    cl_event_buffer
+                                                                        .clock()
+                                                                        .monotonic_nanos(),
+                                                                    cl_event_buffer
+                                                                        .clock()
+                                                                        .wall_clock_nanos(),
+                                                                    &cl_stream_id,
+                                                                    DiagnosticStage::Failure,
+                                                                    TransportType::Tcp,
+                                                                    0,
+                                                                )
+                                                                .with_source(&src_endpoint)
+                                                                .with_reason(format!(
+                                                                    "TCP frame read error: {e}"
+                                                                )),
+                                                                cl_instance_id.as_str(),
+                                                                cl_logical_interface.as_deref(),
+                                                            ),
                                                         );
                                                         break;
                                                     }
@@ -4735,7 +4757,7 @@ impl StreamRunner {
                                             "[stream {}] TCP accept error: {}",
                                             recv_stream_id, e
                                         );
-                                        recv_event_buffer.emit(
+                                        recv_event_buffer.emit(attach_stream_metadata(
                                             DiagnosticEvent::new(
                                                 recv_event_buffer.clock().monotonic_nanos(),
                                                 recv_event_buffer.clock().wall_clock_nanos(),
@@ -4745,7 +4767,9 @@ impl StreamRunner {
                                                 0,
                                             )
                                             .with_reason(format!("TCP accept error: {e}")),
-                                        );
+                                            recv_instance_id.as_str(),
+                                            recv_logical_interface.as_deref(),
+                                        ));
                                     }
                                 }
                             }
@@ -4796,7 +4820,7 @@ impl StreamRunner {
                                     Ok(a) => a,
                                     Err(e) => {
                                         recv_stats.socket_errors.fetch_add(1, Ordering::Relaxed);
-                                        recv_event_buffer.emit(
+                                        recv_event_buffer.emit(attach_stream_metadata(
                                             DiagnosticEvent::new(
                                                 recv_event_buffer.clock().monotonic_nanos(),
                                                 recv_event_buffer.clock().wall_clock_nanos(),
@@ -4809,7 +4833,9 @@ impl StreamRunner {
                                             .with_reason(format!(
                                                 "Address resolution error for TCP source '{target_source_path}' ('{target_addr_str}'): {e}"
                                             )),
-                                        );
+                                            recv_instance_id.as_str(),
+                                            recv_logical_interface.as_deref(),
+                                        ));
                                         thread::sleep(backoff);
                                         continue;
                                     }
@@ -5332,7 +5358,7 @@ impl StreamRunner {
                                                     recv_stats
                                                         .drops_oversized
                                                         .fetch_add(1, Ordering::Relaxed);
-                                                    recv_event_buffer.emit(
+                                                    recv_event_buffer.emit(attach_stream_metadata(
                                                         DiagnosticEvent::new(
                                                             recv_event_buffer.clock().monotonic_nanos(),
                                                             recv_event_buffer.clock().wall_clock_nanos(),
@@ -5346,14 +5372,16 @@ impl StreamRunner {
                                                         .with_reason(format!(
                                                             "Dropped oversized frame (> max {max_packet_size})"
                                                         )),
-                                                    );
+                                                        recv_instance_id.as_str(),
+                                                        recv_logical_interface.as_deref(),
+                                                    ));
                                                     break;
                                                 }
                                                 Err(e) => {
                                                     recv_stats
                                                         .socket_errors
                                                         .fetch_add(1, Ordering::Relaxed);
-                                                    recv_event_buffer.emit(
+                                                    recv_event_buffer.emit(attach_stream_metadata(
                                                         DiagnosticEvent::new(
                                                             recv_event_buffer
                                                                 .clock()
@@ -5370,7 +5398,9 @@ impl StreamRunner {
                                                         .with_reason(format!(
                                                             "TCP frame read error: {e}"
                                                         )),
-                                                    );
+                                                        recv_instance_id.as_str(),
+                                                        recv_logical_interface.as_deref(),
+                                                    ));
                                                     break;
                                                 }
                                             }
@@ -5378,7 +5408,7 @@ impl StreamRunner {
                                     }
                                     Err(e) => {
                                         recv_stats.socket_errors.fetch_add(1, Ordering::Relaxed);
-                                        recv_event_buffer.emit(
+                                        recv_event_buffer.emit(attach_stream_metadata(
                                             DiagnosticEvent::new(
                                                 recv_event_buffer.clock().monotonic_nanos(),
                                                 recv_event_buffer.clock().wall_clock_nanos(),
@@ -5391,7 +5421,9 @@ impl StreamRunner {
                                             .with_reason(format!(
                                                 "Connect error to TCP source {target_addr}: {e}"
                                             )),
-                                        );
+                                            recv_instance_id.as_str(),
+                                            recv_logical_interface.as_deref(),
+                                        ));
                                         let sleep_dur = backoff;
                                         backoff = (backoff * 2).min(max_backoff);
                                         let start = Instant::now();
