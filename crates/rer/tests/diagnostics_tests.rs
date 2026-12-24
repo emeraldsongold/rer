@@ -10,11 +10,20 @@ use rer::diagnostics::{DiagnosticBuffer, DiagnosticEvent, DiagnosticStage, Manua
 #[test]
 fn test_stage_names_and_snake_case_pinned() {
     let cases = [
+        (DiagnosticStage::ObservedAtHost, "\"observed_at_host\""),
         (DiagnosticStage::Received, "\"received\""),
         (DiagnosticStage::Accepted, "\"accepted\""),
         (DiagnosticStage::RoutedOrQueued, "\"routed_or_queued\""),
         (DiagnosticStage::SendAttempted, "\"send_attempted\""),
         (DiagnosticStage::SendSucceeded, "\"send_succeeded\""),
+        (
+            DiagnosticStage::ObservedDownstream,
+            "\"observed_downstream\"",
+        ),
+        (
+            DiagnosticStage::DestinationAcknowledged,
+            "\"destination_acknowledged\"",
+        ),
         (DiagnosticStage::Dropped, "\"dropped\""),
         (DiagnosticStage::Failure, "\"failure\""),
         (DiagnosticStage::HealthTransition, "\"health_transition\""),
@@ -27,7 +36,45 @@ fn test_stage_names_and_snake_case_pinned() {
         let deserialized: DiagnosticStage =
             serde_json::from_str(expected_json).expect("failed to deserialize stage");
         assert_eq!(deserialized, stage);
+
+        let raw = expected_json.trim_matches('"');
+        assert_eq!(stage.to_string(), raw);
+        let parsed: DiagnosticStage = raw.parse().expect("failed to parse stage");
+        assert_eq!(parsed, stage);
     }
+
+    assert!(DiagnosticStage::ObservedAtHost.is_packet_event());
+    assert!(DiagnosticStage::ObservedDownstream.is_packet_event());
+    assert!(DiagnosticStage::DestinationAcknowledged.is_packet_event());
+}
+
+#[test]
+fn test_event_metadata_fields_round_trip_and_skip_when_none() {
+    let base = DiagnosticEvent::new(
+        10,
+        20,
+        "stream-meta",
+        DiagnosticStage::ObservedAtHost,
+        TransportType::Udp,
+        64,
+    );
+    let base_val = serde_json::to_value(&base).expect("serialize base event");
+    let base_obj = base_val.as_object().expect("expected json object");
+    assert!(!base_obj.contains_key("instance_id"));
+    assert!(!base_obj.contains_key("logical_interface"));
+    assert!(!base_obj.contains_key("test_run_id"));
+
+    let enriched = base
+        .with_instance_id("inst-alpha")
+        .with_logical_interface("iface-0")
+        .with_test_run_id("run-42");
+    let json = serde_json::to_string(&enriched).expect("serialize enriched event");
+    let round_trip: DiagnosticEvent =
+        serde_json::from_str(&json).expect("deserialize enriched event");
+    assert_eq!(round_trip.instance_id.as_deref(), Some("inst-alpha"));
+    assert_eq!(round_trip.logical_interface.as_deref(), Some("iface-0"));
+    assert_eq!(round_trip.test_run_id.as_deref(), Some("run-42"));
+    assert_eq!(round_trip.stage, DiagnosticStage::ObservedAtHost);
 }
 
 #[test]

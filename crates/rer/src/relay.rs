@@ -3276,6 +3276,15 @@ impl StreamRunner {
         prebound_socket: Option<PreboundSocket>,
     ) -> io::Result<Self> {
         let stream_id = stream.id.clone();
+        let instance_id = instance.id.clone();
+        let logical_interface = instance
+            .logical_interfaces
+            .iter()
+            .find(|iface| {
+                iface.tx_stream.as_deref() == Some(stream_id.as_str())
+                    || iface.rx_stream.as_deref() == Some(stream_id.as_str())
+            })
+            .map(|iface| iface.id.clone());
         let stats = Arc::new(StreamStats::default());
         let source_path = format!("{stream_prefix}.source.address");
         let mode = instance.mode;
@@ -3407,6 +3416,8 @@ impl StreamRunner {
                 recv_socket.set_read_timeout(Some(Duration::from_millis(100)))?;
 
                 let recv_stream_id = stream_id.clone();
+                let recv_instance_id = instance_id.clone();
+                let recv_logical_interface = logical_interface.clone();
                 let recv_stats = Arc::clone(&stats);
                 let recv_shutdown = Arc::clone(&shutdown_flag);
                 let recv_queue = Arc::clone(&queue);
@@ -3636,6 +3647,10 @@ impl StreamRunner {
                                 let extracted_ccsds_flags = ccsds_info.flags;
 
                                 let attach_diag = |mut ev: DiagnosticEvent| -> DiagnosticEvent {
+                                    ev = ev.with_instance_id(recv_instance_id.as_str());
+                                    if let Some(ref iface) = recv_logical_interface {
+                                        ev = ev.with_logical_interface(iface.as_str());
+                                    }
                                     if let Some(s) = extracted_seq {
                                         ev = ev.with_sequence_number(s);
                                     }
@@ -3978,6 +3993,8 @@ impl StreamRunner {
                 let ltp_config_for_tcp = stream.inspection.as_ref().and_then(|i| i.ltp.clone());
                 let srt_config_for_tcp = stream.inspection.as_ref().and_then(|i| i.srt.clone());
                 let recv_stream_id = stream_id.clone();
+                let recv_instance_id = instance_id.clone();
+                let recv_logical_interface = logical_interface.clone();
                 let recv_stats = Arc::clone(&stats);
                 let recv_shutdown = Arc::clone(&shutdown_flag);
                 let recv_queue = Arc::clone(&queue);
@@ -4061,6 +4078,8 @@ impl StreamRunner {
                                         let cl_condvar = Arc::clone(&recv_condvar);
                                         let cl_event_buffer = recv_event_buffer.clone();
                                         let cl_stream_id = recv_stream_id.clone();
+                                        let cl_instance_id = recv_instance_id.clone();
+                                        let cl_logical_interface = recv_logical_interface.clone();
                                         let cl_primary_dest = recv_primary_dest.clone();
                                         let cl_seq_tracker = Arc::clone(&recv_seq_tracker);
                                         let cl_source_framing = source_framing;
@@ -4295,6 +4314,10 @@ impl StreamRunner {
                                                             ccsds_info.flags;
 
                                                         let attach_diag = |mut ev: DiagnosticEvent| -> DiagnosticEvent {
+                                                            ev = ev.with_instance_id(cl_instance_id.as_str());
+                                                            if let Some(ref iface) = cl_logical_interface {
+                                                                ev = ev.with_logical_interface(iface.as_str());
+                                                            }
                                                             if let Some(s) = extracted_seq {
                                                                 ev = ev.with_sequence_number(s);
                                                             }
@@ -4983,6 +5006,10 @@ impl StreamRunner {
                                                     let extracted_ccsds_flags = ccsds_info.flags;
 
                                                     let attach_diag = |mut ev: DiagnosticEvent| -> DiagnosticEvent {
+                                                        ev = ev.with_instance_id(recv_instance_id.as_str());
+                                                        if let Some(ref iface) = recv_logical_interface {
+                                                            ev = ev.with_logical_interface(iface.as_str());
+                                                        }
                                                         if let Some(s) = extracted_seq {
                                                             ev = ev.with_sequence_number(s);
                                                         }

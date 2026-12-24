@@ -22,10 +22,13 @@ use crate::srt::{
     SrtParseStatus,
 };
 
-/// Stage in packet lifecycle or diagnostic event category (SPEC §8, stages 2–6, drops, failures, and health).
+/// Stage in packet lifecycle or diagnostic event category (SPEC §8, stages 1–8, drops, failures, and health).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticStage {
+    /// Stage 1: Packet observed at a host or capture point.
+    #[serde(rename = "observed_at_host")]
+    ObservedAtHost,
     /// Stage 2: Packet received by a RER socket.
     #[serde(rename = "received")]
     Received,
@@ -41,6 +44,12 @@ pub enum DiagnosticStage {
     /// Stage 6: Output send call succeeded.
     #[serde(rename = "send_succeeded")]
     SendSucceeded,
+    /// Stage 7: Packet independently observed by a downstream relay or test receiver.
+    #[serde(rename = "observed_downstream")]
+    ObservedDownstream,
+    /// Stage 8: Packet acknowledged or processed by the destination application.
+    #[serde(rename = "destination_acknowledged")]
+    DestinationAcknowledged,
     /// Packet dropped due to full queue, rate limit, buffer contention, or policy.
     #[serde(rename = "dropped")]
     Dropped,
@@ -87,11 +96,14 @@ pub type Stage = DiagnosticStage;
 impl fmt::Display for DiagnosticStage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ObservedAtHost => write!(f, "observed_at_host"),
             Self::Received => write!(f, "received"),
             Self::Accepted => write!(f, "accepted"),
             Self::RoutedOrQueued => write!(f, "routed_or_queued"),
             Self::SendAttempted => write!(f, "send_attempted"),
             Self::SendSucceeded => write!(f, "send_succeeded"),
+            Self::ObservedDownstream => write!(f, "observed_downstream"),
+            Self::DestinationAcknowledged => write!(f, "destination_acknowledged"),
             Self::Dropped => write!(f, "dropped"),
             Self::Failure => write!(f, "failure"),
             Self::HealthTransition => write!(f, "health_transition"),
@@ -118,11 +130,14 @@ impl DiagnosticStage {
     pub const fn is_packet_event(self) -> bool {
         match self {
             Self::Dropped | Self::Failure | Self::HealthTransition => false,
-            Self::Received
+            Self::ObservedAtHost
+            | Self::Received
             | Self::Accepted
             | Self::RoutedOrQueued
             | Self::SendAttempted
             | Self::SendSucceeded
+            | Self::ObservedDownstream
+            | Self::DestinationAcknowledged
             | Self::BundleInspection
             | Self::LtpInspection
             | Self::SrtInspection
@@ -142,11 +157,14 @@ impl FromStr for DiagnosticStage {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
+            "observed_at_host" => Ok(Self::ObservedAtHost),
             "received" => Ok(Self::Received),
             "accepted" => Ok(Self::Accepted),
             "routed_or_queued" => Ok(Self::RoutedOrQueued),
             "send_attempted" => Ok(Self::SendAttempted),
             "send_succeeded" => Ok(Self::SendSucceeded),
+            "observed_downstream" => Ok(Self::ObservedDownstream),
+            "destination_acknowledged" => Ok(Self::DestinationAcknowledged),
             "dropped" => Ok(Self::Dropped),
             "failure" => Ok(Self::Failure),
             "health_transition" => Ok(Self::HealthTransition),
@@ -2655,9 +2673,21 @@ pub struct DiagnosticEvent {
     #[serde(alias = "wall_clock_timestamp_ns", alias = "wall_clock")]
     pub wall_clock_timestamp: u64,
 
+    /// Optional instance identifier (SPEC §8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+
+    /// Optional logical interface identifier (SPEC §6, §8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_interface: Option<String>,
+
     /// Forwarding stream identifier.
     #[serde(alias = "stream")]
     pub stream_id: String,
+
+    /// Optional test run identifier for correlated simulation/test runs (SPEC §8, §11, §13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_run_id: Option<String>,
 
     /// Packet processing stage or event category.
     pub stage: DiagnosticStage,
@@ -3167,7 +3197,10 @@ impl DiagnosticEvent {
         Self {
             monotonic_timestamp,
             wall_clock_timestamp,
+            instance_id: None,
+            logical_interface: None,
             stream_id: stream_id.into(),
+            test_run_id: None,
             stage,
             source_endpoint: None,
             destination_endpoint: None,
@@ -3284,6 +3317,27 @@ impl DiagnosticEvent {
     pub fn with_multicast_info(mut self, group: Option<&str>, interface: Option<&str>) -> Self {
         self.multicast_group = group.map(|s| s.to_string());
         self.multicast_interface = interface.map(|s| s.to_string());
+        self
+    }
+
+    /// Sets the instance identifier (SPEC §8).
+    #[must_use]
+    pub fn with_instance_id(mut self, instance_id: impl Into<String>) -> Self {
+        self.instance_id = Some(instance_id.into());
+        self
+    }
+
+    /// Sets the logical interface identifier (SPEC §6, §8).
+    #[must_use]
+    pub fn with_logical_interface(mut self, logical_interface: impl Into<String>) -> Self {
+        self.logical_interface = Some(logical_interface.into());
+        self
+    }
+
+    /// Sets the test run identifier (SPEC §8, §11, §13).
+    #[must_use]
+    pub fn with_test_run_id(mut self, test_run_id: impl Into<String>) -> Self {
+        self.test_run_id = Some(test_run_id.into());
         self
     }
 
@@ -4797,6 +4851,12 @@ impl DiagnosticTestState {
         OperationalMode::Test
     }
 
+    /// Returns the instance identifier associated with this test state.
+    #[must_use]
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
     /// Ends the test run with the given reason, recording an end event and switching mode to prior_mode.
     pub fn end_run(&self, reason: impl Into<String>) {
         if !self.ended.swap(true, Ordering::SeqCst) {
@@ -4812,9 +4872,12 @@ impl DiagnosticTestState {
                 TransportType::Udp,
                 0,
             )
+            .with_instance_id(self.instance_id.clone())
             .with_reason(r);
             if let Some(ref cid) = self.correlation_id {
-                event = event.with_correlation_id(cid.clone());
+                event = event
+                    .with_correlation_id(cid.clone())
+                    .with_test_run_id(cid.clone());
             }
             if let Ok(mut lock) = self.pending_end_event.lock() {
                 *lock = Some(event);
@@ -5238,10 +5301,16 @@ impl DiagnosticBuffer {
                 }
                 return false;
             }
+            if event.instance_id.is_none() {
+                event.instance_id = Some(ts.instance_id().to_string());
+            }
             if mode == OperationalMode::Test {
                 if let Some(corr) = ts.on_event_recorded() {
                     if event.correlation_id.is_none() {
-                        event.correlation_id = Some(corr);
+                        event.correlation_id = Some(corr.clone());
+                    }
+                    if event.test_run_id.is_none() {
+                        event.test_run_id = Some(corr);
                     }
                 }
             }
