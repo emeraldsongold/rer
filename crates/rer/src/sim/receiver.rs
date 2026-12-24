@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{TcpListener, UdpSocket};
 use std::time::{Duration, Instant};
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::packet::{Packet, PacketError};
-use super::sha256::sha256_hex;
+use super::sha256::Sha256Hasher;
 
 /// Details about a packet that arrived out of sequential order.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,10 +79,11 @@ impl ReceiverReport {
     }
 }
 
-struct StoredPacket {
-    sequence: u64,
-    payload: Vec<u8>,
-}
+/// Default maximum number of out-of-order sequence numbers tracked above the contiguous watermark.
+pub const DEFAULT_MAX_SEQUENCE_WINDOW: usize = 65_536;
+
+/// Default maximum number of out-of-order packet payloads buffered for incremental stream hashing.
+pub const DEFAULT_MAX_REORDER_BUFFER: usize = 4_096;
 
 /// Test receiver that verifies packet counts, payload hashes, and reports
 /// loss, duplication, and reordering as JSON.
@@ -90,8 +91,15 @@ pub struct TrafficReceiver {
     test_id: Option<String>,
     expected_count: Option<u64>,
     expected_stream_hash: Option<String>,
-    received_packets: Vec<StoredPacket>,
-    seen_sequences: HashSet<u64>,
+    stream_hasher: Sha256Hasher,
+    next_hash_seq: u64,
+    pending_payloads: BTreeMap<u64, Vec<u8>>,
+    max_reorder_buffer: usize,
+    stream_hash_incomplete: bool,
+    contiguous_seq: u64,
+    out_of_order_seen: BTreeSet<u64>,
+    max_sequence_window: usize,
+    unique_received_count: u64,
     highest_seq_seen: Option<u64>,
     duplicates: Vec<u64>,
     reordered: Vec<ReorderedPacket>,
@@ -112,8 +120,15 @@ impl TrafficReceiver {
             test_id: None,
             expected_count,
             expected_stream_hash,
-            received_packets: Vec::new(),
-            seen_sequences: HashSet::new(),
+            stream_hasher: Sha256Hasher::new(),
+            next_hash_seq: 0,
+            pending_payloads: BTreeMap::new(),
+            max_reorder_buffer: DEFAULT_MAX_REORDER_BUFFER,
+            stream_hash_incomplete: false,
+            contiguous_seq: 0,
+            out_of_order_seen: BTreeSet::new(),
+            max_sequence_window: DEFAULT_MAX_SEQUENCE_WINDOW,
+            unique_received_count: 0,
             highest_seq_seen: None,
             duplicates: Vec::new(),
             reordered: Vec::new(),
@@ -155,6 +170,60 @@ impl TrafficReceiver {
         self.rollover_count
     }
 
+    fn has_seen(&self, seq: u64) -> bool {
+        seq < self.contiguous_seq || self.out_of_order_seen.contains(&seq)
+    }
+
+    fn mark_seen(&mut self, seq: u64) {
+        if seq == self.contiguous_seq {
+            self.contiguous_seq = self.contiguous_seq.saturating_add(1);
+            while self.out_of_order_seen.remove(&self.contiguous_seq) {
+                self.contiguous_seq = self.contiguous_seq.saturating_add(1);
+            }
+        } else if seq > self.contiguous_seq {
+            self.out_of_order_seen.insert(seq);
+            while self.out_of_order_seen.len() > self.max_sequence_window {
+                if let Some(evicted) = self.out_of_order_seen.pop_first() {
+                    self.contiguous_seq = evicted.saturating_add(1);
+                    while self.out_of_order_seen.remove(&self.contiguous_seq) {
+                        self.contiguous_seq = self.contiguous_seq.saturating_add(1);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn record_payload_for_hash(&mut self, seq: u64, payload: &[u8]) {
+        if seq == self.next_hash_seq {
+            self.stream_hasher.update(payload);
+            self.next_hash_seq = self.next_hash_seq.saturating_add(1);
+            while let Some(pending) = self.pending_payloads.remove(&self.next_hash_seq) {
+                self.stream_hasher.update(&pending);
+                self.next_hash_seq = self.next_hash_seq.saturating_add(1);
+            }
+        } else if seq > self.next_hash_seq {
+            if self.max_reorder_buffer == 0 {
+                self.stream_hash_incomplete = true;
+                return;
+            }
+            if self.pending_payloads.len() >= self.max_reorder_buffer {
+                if let Some((evicted_seq, evicted_payload)) = self.pending_payloads.pop_first() {
+                    self.stream_hasher.update(&evicted_payload);
+                    self.next_hash_seq = evicted_seq.saturating_add(1);
+                    while let Some(pending) = self.pending_payloads.remove(&self.next_hash_seq) {
+                        self.stream_hasher.update(&pending);
+                        self.next_hash_seq = self.next_hash_seq.saturating_add(1);
+                    }
+                }
+            }
+            self.pending_payloads.insert(seq, payload.to_vec());
+        } else {
+            self.stream_hash_incomplete = true;
+        }
+    }
+
     /// Records an incoming packet and checks its payload hash, sequence ordering, and duplication.
     pub fn record_packet(&mut self, packet: &Packet) {
         if self.start_time.is_none() {
@@ -191,18 +260,22 @@ impl TrafficReceiver {
             self.rollover_count += 1;
             self.rollover_sequences.push(packet.sequence);
             self.highest_seq_seen = Some(packet.sequence);
-            self.seen_sequences.clear();
+            while let Some((_, pending)) = self.pending_payloads.pop_first() {
+                self.stream_hasher.update(&pending);
+            }
+            self.next_hash_seq = packet.sequence;
+            self.contiguous_seq = 0;
+            self.out_of_order_seen.clear();
+            self.unique_received_count = 0;
         }
 
         // Check for duplication
-        if self.seen_sequences.contains(&packet.sequence) {
+        if self.has_seen(packet.sequence) {
             self.duplicates.push(packet.sequence);
         } else {
-            self.seen_sequences.insert(packet.sequence);
-            self.received_packets.push(StoredPacket {
-                sequence: packet.sequence,
-                payload: packet.payload.clone(),
-            });
+            self.mark_seen(packet.sequence);
+            self.unique_received_count += 1;
+            self.record_payload_for_hash(packet.sequence, &packet.payload);
         }
 
         // Check for reordering if not a rollover
@@ -243,8 +316,8 @@ impl TrafficReceiver {
 
         let mut lost_sequences = Vec::new();
         if let Some(max_expected) = expected_total {
-            for seq in 0..max_expected {
-                if !self.seen_sequences.contains(&seq) {
+            for seq in self.contiguous_seq..max_expected {
+                if !self.out_of_order_seen.contains(&seq) {
                     lost_sequences.push(seq);
                 }
             }
@@ -258,15 +331,12 @@ impl TrafficReceiver {
             0.0
         };
 
-        // Compute actual stream hash by ordering unique received packets by sequence
-        let mut sorted_packets = self.received_packets.iter().collect::<Vec<&StoredPacket>>();
-        sorted_packets.sort_by_key(|p| p.sequence);
-
-        let mut concatenated = Vec::new();
-        for p in &sorted_packets {
-            concatenated.extend_from_slice(&p.payload);
+        // Finalize incremental stream hash, folding any remaining out-of-order payloads in sequence order
+        let mut hasher = self.stream_hasher.clone();
+        for payload in self.pending_payloads.values() {
+            hasher.update(payload);
         }
-        let actual_stream_hash = Some(sha256_hex(&concatenated));
+        let actual_stream_hash = Some(hasher.finalize_hex());
 
         let stream_hash_matches = match (&self.expected_stream_hash, &actual_stream_hash) {
             (Some(exp), Some(act)) => exp == act,
@@ -274,7 +344,8 @@ impl TrafficReceiver {
             _ => false,
         };
 
-        let payload_hashes_verified = self.corrupted.is_empty() && stream_hash_matches;
+        let payload_hashes_verified =
+            self.corrupted.is_empty() && !self.stream_hash_incomplete && stream_hash_matches;
 
         let counts_match = match self.expected_count {
             Some(exp) => self.total_received == exp && lost_count == 0,
@@ -296,7 +367,7 @@ impl TrafficReceiver {
             test_id: self.test_id.clone(),
             expected_count: self.expected_count,
             received_count: self.total_received,
-            unique_received_count: self.seen_sequences.len() as u64,
+            unique_received_count: self.unique_received_count,
             lost_count,
             gap_count: lost_count,
             duplicate_count: self.duplicates.len() as u64,
@@ -321,10 +392,11 @@ impl TrafficReceiver {
     pub fn all_expected_received(&self) -> bool {
         match self.expected_count {
             Some(exp) => {
-                if (self.seen_sequences.len() as u64) < exp {
+                if self.unique_received_count < exp {
                     return false;
                 }
-                (0..exp).all(|seq| self.seen_sequences.contains(&seq))
+                self.contiguous_seq >= exp
+                    || (self.contiguous_seq..exp).all(|seq| self.out_of_order_seen.contains(&seq))
             }
             None => false,
         }
@@ -670,5 +742,37 @@ mod tests {
         assert_eq!(report.lost_count, 1);
         assert_eq!(report.lost_sequences, vec![1]);
         assert_eq!(report.unique_received_count, 2);
+    }
+
+    #[test]
+    fn test_receiver_incremental_hash_and_bounded_tracking() {
+        let mut expected_hasher = Sha256Hasher::new();
+        let mut receiver = TrafficReceiver::new(Some(10), None);
+        for seq in 0..10u64 {
+            let payload = format!("pkt-{}", seq).into_bytes();
+            expected_hasher.update(&payload);
+            let pkt = Packet::new(format!("p{}", seq), seq, seq, payload);
+            receiver.record_packet(&pkt);
+        }
+        assert!(receiver.pending_payloads.is_empty());
+        assert!(receiver.out_of_order_seen.is_empty());
+        assert_eq!(receiver.contiguous_seq, 10);
+        let report = receiver.report();
+        assert!(report.pass);
+        assert_eq!(
+            report.actual_stream_hash,
+            Some(expected_hasher.finalize_hex())
+        );
+
+        // Enforce bounds when a gap prevents advancing the contiguous watermark.
+        let mut bounded = TrafficReceiver::new(Some(20), None);
+        bounded.max_reorder_buffer = 3;
+        bounded.max_sequence_window = 4;
+        for seq in 1..=10u64 {
+            let pkt = Packet::new(format!("p{}", seq), seq, seq, vec![seq as u8]);
+            bounded.record_packet(&pkt);
+            assert!(bounded.pending_payloads.len() <= 3);
+            assert!(bounded.out_of_order_seen.len() <= 4);
+        }
     }
 }
