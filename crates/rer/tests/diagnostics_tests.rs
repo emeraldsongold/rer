@@ -1261,3 +1261,150 @@ fn test_diagnostic_buffer_recovers_from_poisoned_mutex() {
     buffer.reset();
     assert_eq!(buffer.dropped_count(), 0);
 }
+
+#[test]
+fn test_stream_runner_attaches_metadata_to_receive_egress_and_health_events() {
+    use rer::relay::StreamRunner;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let src_port = pick_test_port();
+    let dest_socket = UdpSocket::bind("127.0.0.1:0").expect("bind dest socket");
+    dest_socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    let dest_addr = dest_socket.local_addr().expect("dest local addr");
+
+    let tcp_src_port = pick_test_port();
+    let closed_tcp_listener = TcpListener::bind("127.0.0.1:0").expect("bind temp tcp");
+    let closed_tcp_addr = closed_tcp_listener.local_addr().expect("temp tcp addr");
+    drop(closed_tcp_listener);
+
+    let yaml = format!(
+        r#"
+version: "1"
+instances:
+  - id: "inst-meta-e2e"
+    mode: "debug"
+    logical_interfaces:
+      - id: "iface-meta-0"
+        tx_stream: "s-meta"
+      - id: "iface-tcp-fail"
+        rx_stream: "s-tcp-fail"
+    streams:
+      - id: "s-meta"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{src_port}"
+        destination:
+          transport: "udp"
+          address: "{dest_addr}"
+      - id: "s-tcp-fail"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{tcp_src_port}"
+        destination:
+          transport: "tcp"
+          address: "{closed_tcp_addr}"
+"#
+    );
+
+    let cfg = Config::from_yaml_str(&yaml).expect("parse config");
+    let instance = &cfg.instances[0];
+    let udp_stream = &instance.streams[0];
+    let tcp_stream = &instance.streams[1];
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let runner = StreamRunner::start(udp_stream, instance, Arc::clone(&shutdown))
+        .expect("start udp stream runner");
+    thread::sleep(Duration::from_millis(50));
+
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+    sender
+        .send_to(b"hello-metadata", format!("127.0.0.1:{src_port}"))
+        .expect("send udp packet");
+
+    let mut buf = [0u8; 64];
+    let (n, _) = dest_socket.recv_from(&mut buf).expect("receive forwarded");
+    assert_eq!(&buf[..n], b"hello-metadata");
+
+    runner.emit_health_transition(false, "manual check");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = runner.event_buffer().snapshot();
+        if snap
+            .events
+            .iter()
+            .any(|e| e.stage == DiagnosticStage::SendSucceeded)
+            && snap
+                .events
+                .iter()
+                .any(|e| e.stage == DiagnosticStage::HealthTransition)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for UDP diagnostic events"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let snap = runner.event_buffer().snapshot();
+    for stage in [
+        DiagnosticStage::Received,
+        DiagnosticStage::Accepted,
+        DiagnosticStage::RoutedOrQueued,
+        DiagnosticStage::SendAttempted,
+        DiagnosticStage::SendSucceeded,
+        DiagnosticStage::HealthTransition,
+    ] {
+        let ev = snap
+            .events
+            .iter()
+            .find(|e| e.stage == stage)
+            .unwrap_or_else(|| panic!("expected event with stage {stage:?}"));
+        assert_eq!(
+            ev.instance_id.as_deref(),
+            Some("inst-meta-e2e"),
+            "missing/wrong instance_id on stage {stage:?}"
+        );
+        assert_eq!(
+            ev.logical_interface.as_deref(),
+            Some("iface-meta-0"),
+            "missing/wrong logical_interface on stage {stage:?}"
+        );
+    }
+
+    let tcp_runner = StreamRunner::start(tcp_stream, instance, Arc::clone(&shutdown))
+        .expect("start tcp stream runner");
+    let tcp_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let tcp_failure = loop {
+        let tcp_snap = tcp_runner.event_buffer().snapshot();
+        if let Some(ev) = tcp_snap
+            .events
+            .iter()
+            .find(|e| e.stage == DiagnosticStage::Failure)
+        {
+            break ev.clone();
+        }
+        assert!(
+            std::time::Instant::now() < tcp_deadline,
+            "timed out waiting for TCP destination Failure event"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(tcp_failure.instance_id.as_deref(), Some("inst-meta-e2e"));
+    assert_eq!(
+        tcp_failure.logical_interface.as_deref(),
+        Some("iface-tcp-fail")
+    );
+
+    shutdown.store(true, Ordering::SeqCst);
+    runner.stop();
+    tcp_runner.stop();
+}

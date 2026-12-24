@@ -615,6 +615,8 @@ struct TcpDestinationConnection {
     address: String,
     config_path: String,
     stream_id: String,
+    instance_id: String,
+    logical_interface: Option<String>,
     event_buffer: DiagnosticBuffer,
     framing: FramingMode,
     stream: Option<TcpStream>,
@@ -631,6 +633,8 @@ impl TcpDestinationConnection {
         address: String,
         config_path: String,
         stream_id: String,
+        instance_id: String,
+        logical_interface: Option<String>,
         event_buffer: DiagnosticBuffer,
         framing: FramingMode,
     ) -> Self {
@@ -638,6 +642,8 @@ impl TcpDestinationConnection {
             address,
             config_path,
             stream_id,
+            instance_id,
+            logical_interface,
             event_buffer,
             framing,
             stream: None,
@@ -648,6 +654,14 @@ impl TcpDestinationConnection {
             write_timeout: Duration::from_millis(500),
             next_connect_attempt: None,
         }
+    }
+
+    fn attach_metadata(&self, mut ev: DiagnosticEvent) -> DiagnosticEvent {
+        ev = ev.with_instance_id(self.instance_id.as_str());
+        if let Some(ref iface) = self.logical_interface {
+            ev = ev.with_logical_interface(iface.as_str());
+        }
+        ev
     }
 
     fn try_connect(&mut self, stats: &StreamStats) -> bool {
@@ -674,21 +688,23 @@ impl TcpDestinationConnection {
                         e
                     );
                     self.event_buffer.emit(
-                        DiagnosticEvent::new(
-                            self.event_buffer.clock().monotonic_nanos(),
-                            self.event_buffer.clock().wall_clock_nanos(),
-                            &self.stream_id,
-                            DiagnosticStage::Failure,
-                            TransportType::Tcp,
-                            0,
-                        )
-                        .with_destination(format_endpoint(&self.address))
-                        .with_reason(format!(
-                            "Address resolution error for '{}' ('{}'): {}",
-                            self.config_path,
-                            format_endpoint(&self.address),
-                            e
-                        )),
+                        self.attach_metadata(
+                            DiagnosticEvent::new(
+                                self.event_buffer.clock().monotonic_nanos(),
+                                self.event_buffer.clock().wall_clock_nanos(),
+                                &self.stream_id,
+                                DiagnosticStage::Failure,
+                                TransportType::Tcp,
+                                0,
+                            )
+                            .with_destination(format_endpoint(&self.address))
+                            .with_reason(format!(
+                                "Address resolution error for '{}' ('{}'): {}",
+                                self.config_path,
+                                format_endpoint(&self.address),
+                                e
+                            )),
+                        ),
                     );
                     return false;
                 }
@@ -717,21 +733,23 @@ impl TcpDestinationConnection {
                     e
                 );
                 self.event_buffer.emit(
-                    DiagnosticEvent::new(
-                        self.event_buffer.clock().monotonic_nanos(),
-                        self.event_buffer.clock().wall_clock_nanos(),
-                        &self.stream_id,
-                        DiagnosticStage::Failure,
-                        TransportType::Tcp,
-                        0,
-                    )
-                    .with_destination(format_endpoint(&self.address))
-                    .with_reason(format!(
-                        "Connect error to '{}' (backoff {:?}): {}",
-                        format_endpoint(&self.address),
-                        wait,
-                        e
-                    )),
+                    self.attach_metadata(
+                        DiagnosticEvent::new(
+                            self.event_buffer.clock().monotonic_nanos(),
+                            self.event_buffer.clock().wall_clock_nanos(),
+                            &self.stream_id,
+                            DiagnosticStage::Failure,
+                            TransportType::Tcp,
+                            0,
+                        )
+                        .with_destination(format_endpoint(&self.address))
+                        .with_reason(format!(
+                            "Connect error to '{}' (backoff {:?}): {}",
+                            format_endpoint(&self.address),
+                            wait,
+                            e
+                        )),
+                    ),
                 );
                 false
             }
@@ -797,16 +815,18 @@ impl TcpDestinationConnection {
                 stats.backpressure_events.fetch_add(1, Ordering::SeqCst);
                 stats.destination_errors.fetch_add(1, Ordering::SeqCst);
                 self.event_buffer.emit(
-                    DiagnosticEvent::new(
-                        self.event_buffer.clock().monotonic_nanos(),
-                        self.event_buffer.clock().wall_clock_nanos(),
-                        &self.stream_id,
-                        DiagnosticStage::Failure,
-                        TransportType::Tcp,
-                        payload.len() as u64,
-                    )
-                    .with_destination(format_endpoint(&self.address))
-                    .with_reason("tcp slow reader backpressure / write timeout"),
+                    self.attach_metadata(
+                        DiagnosticEvent::new(
+                            self.event_buffer.clock().monotonic_nanos(),
+                            self.event_buffer.clock().wall_clock_nanos(),
+                            &self.stream_id,
+                            DiagnosticStage::Failure,
+                            TransportType::Tcp,
+                            payload.len() as u64,
+                        )
+                        .with_destination(format_endpoint(&self.address))
+                        .with_reason("tcp slow reader backpressure / write timeout"),
+                    ),
                 );
                 Err(io::Error::new(
                     e.kind(),
@@ -821,16 +841,18 @@ impl TcpDestinationConnection {
                 self.backoff = (self.backoff * 2).min(self.max_backoff);
                 self.next_connect_attempt = Some(Instant::now() + wait);
                 self.event_buffer.emit(
-                    DiagnosticEvent::new(
-                        self.event_buffer.clock().monotonic_nanos(),
-                        self.event_buffer.clock().wall_clock_nanos(),
-                        &self.stream_id,
-                        DiagnosticStage::Failure,
-                        TransportType::Tcp,
-                        payload.len() as u64,
-                    )
-                    .with_destination(format_endpoint(&self.address))
-                    .with_reason(format!("TCP write error: {e}")),
+                    self.attach_metadata(
+                        DiagnosticEvent::new(
+                            self.event_buffer.clock().monotonic_nanos(),
+                            self.event_buffer.clock().wall_clock_nanos(),
+                            &self.stream_id,
+                            DiagnosticStage::Failure,
+                            TransportType::Tcp,
+                            payload.len() as u64,
+                        )
+                        .with_destination(format_endpoint(&self.address))
+                        .with_reason(format!("TCP write error: {e}")),
+                    ),
                 );
                 Err(e)
             }
@@ -3192,6 +3214,8 @@ pub enum PreboundSocket {
 /// Active forwarding runner for a single stream (UDP or TCP).
 pub struct StreamRunner {
     pub stream_id: String,
+    instance_id: String,
+    logical_interface: Option<String>,
     pub stats: Arc<StreamStats>,
     pub event_buffer: DiagnosticBuffer,
     pub mode: OperationalMode,
@@ -3867,7 +3891,7 @@ impl StreamRunner {
                                 match push_result {
                                     PushResult::Enqueued => {
                                         if recv_event_buffer.should_emit_packet_events() {
-                                            recv_event_buffer.emit(
+                                            recv_event_buffer.emit(attach_diag(
                                                 DiagnosticEvent::new(
                                                     recv_event_buffer.clock().monotonic_nanos(),
                                                     recv_event_buffer.clock().wall_clock_nanos(),
@@ -3878,7 +3902,7 @@ impl StreamRunner {
                                                 )
                                                 .with_source(&src_endpoint)
                                                 .with_destination(&recv_primary_dest),
-                                            );
+                                            ));
                                         }
                                         recv_condvar.notify_one();
                                     }
@@ -4526,7 +4550,7 @@ impl StreamRunner {
                                                                 if cl_event_buffer
                                                                     .should_emit_packet_events()
                                                                 {
-                                                                    cl_event_buffer.emit(
+                                                                    cl_event_buffer.emit(attach_diag(
                                                                         DiagnosticEvent::new(
                                                                             cl_event_buffer.clock().monotonic_nanos(),
                                                                             cl_event_buffer.clock().wall_clock_nanos(),
@@ -4537,7 +4561,7 @@ impl StreamRunner {
                                                                         )
                                                                         .with_source(&src_endpoint)
                                                                         .with_destination(&cl_primary_dest),
-                                                                    );
+                                                                    ));
                                                                 }
                                                                 cl_condvar.notify_one();
                                                             }
@@ -5201,7 +5225,7 @@ impl StreamRunner {
                                                             if recv_event_buffer
                                                                 .should_emit_packet_events()
                                                             {
-                                                                recv_event_buffer.emit(
+                                                                recv_event_buffer.emit(attach_diag(
                                                                     DiagnosticEvent::new(
                                                                         recv_event_buffer.clock().monotonic_nanos(),
                                                                         recv_event_buffer.clock().wall_clock_nanos(),
@@ -5212,7 +5236,7 @@ impl StreamRunner {
                                                                     )
                                                                     .with_source(&src_endpoint)
                                                                     .with_destination(&recv_primary_dest),
-                                                                );
+                                                                ));
                                                             }
                                                             recv_condvar.notify_one();
                                                         }
@@ -5393,6 +5417,8 @@ impl StreamRunner {
         // Egress Forwarder Setup (UDP and TCP destinations)
         // -------------------------------------------------------------------
         let fwd_stream_id = stream_id.clone();
+        let fwd_instance_id = instance_id.clone();
+        let fwd_logical_interface = logical_interface.clone();
         let fwd_stats = Arc::clone(&stats);
         let fwd_shutdown = Arc::clone(&shutdown_flag);
         let fwd_queue = Arc::clone(&queue);
@@ -5413,6 +5439,13 @@ impl StreamRunner {
         let fwd_stream_multicast = stream.multicast.clone();
 
         let fwd_handle = thread::spawn(move || {
+            let attach_diag = |mut ev: DiagnosticEvent| -> DiagnosticEvent {
+                ev = ev.with_instance_id(fwd_instance_id.as_str());
+                if let Some(ref iface) = fwd_logical_interface {
+                    ev = ev.with_logical_interface(iface.as_str());
+                }
+                ev
+            };
             let ipv4_socket = bind_udp_socket(SocketAddr::from(([0, 0, 0, 0], 0))).ok();
             let ipv6_socket = bind_udp_socket(SocketAddr::from(([0; 16], 0))).ok();
 
@@ -5457,6 +5490,8 @@ impl StreamRunner {
                             d.address.clone(),
                             path.clone(),
                             fwd_stream_id.clone(),
+                            fwd_instance_id.clone(),
+                            fwd_logical_interface.clone(),
                             fwd_event_buffer.clone(),
                             framing,
                         ))
@@ -5532,7 +5567,7 @@ impl StreamRunner {
                             let dest_addr_str = format_endpoint(&dest.address);
 
                             if fwd_event_buffer.should_emit_packet_events() {
-                                fwd_event_buffer.emit(
+                                fwd_event_buffer.emit(attach_diag(
                                     DiagnosticEvent::new(
                                         fwd_event_buffer.clock().monotonic_nanos(),
                                         fwd_event_buffer.clock().wall_clock_nanos(),
@@ -5543,7 +5578,7 @@ impl StreamRunner {
                                     )
                                     .with_source(&src_addr_str)
                                     .with_destination(&dest_addr_str),
-                                );
+                                ));
                             }
 
                             match dest.transport {
@@ -5664,7 +5699,7 @@ impl StreamRunner {
                                                             }
                                                         }
 
-                                                        fwd_event_buffer.emit(ev);
+                                                        fwd_event_buffer.emit(attach_diag(ev));
                                                     }
                                                     fwd_stats
                                                         .forwarded_packets
@@ -5684,7 +5719,7 @@ impl StreamRunner {
                                                         "[stream {}] UDP destination error sending to {}: {}",
                                                         fwd_stream_id, target_addr, err
                                                     );
-                                                    fwd_event_buffer.emit(
+                                                    fwd_event_buffer.emit(attach_diag(
                                                         DiagnosticEvent::new(
                                                             fwd_event_buffer.clock().monotonic_nanos(),
                                                             fwd_event_buffer.clock().wall_clock_nanos(),
@@ -5698,7 +5733,7 @@ impl StreamRunner {
                                                         .with_reason(format!(
                                                             "UDP destination error sending to {target_addr}: {err}"
                                                         )),
-                                                    );
+                                                    ));
                                                 }
                                             }
                                         }
@@ -5714,7 +5749,7 @@ impl StreamRunner {
                                                 format_endpoint(&dest.address),
                                                 err
                                             );
-                                            fwd_event_buffer.emit(
+                                            fwd_event_buffer.emit(attach_diag(
                                                 DiagnosticEvent::new(
                                                     fwd_event_buffer.clock().monotonic_nanos(),
                                                     fwd_event_buffer.clock().wall_clock_nanos(),
@@ -5731,7 +5766,7 @@ impl StreamRunner {
                                                     format_endpoint(&dest.address),
                                                     err
                                                 )),
-                                            );
+                                            ));
                                         }
                                     }
                                 }
@@ -5795,7 +5830,7 @@ impl StreamRunner {
                                                 }
                                             }
 
-                                            fwd_event_buffer.emit(ev);
+                                            fwd_event_buffer.emit(attach_diag(ev));
                                         }
                                     }
                                 }
@@ -5825,6 +5860,8 @@ impl StreamRunner {
 
         Ok(Self {
             stream_id,
+            instance_id,
+            logical_interface,
             stats,
             event_buffer,
             mode,
@@ -5858,17 +5895,20 @@ impl StreamRunner {
         let state_str = if healthy { "healthy" } else { "unhealthy" };
         let reason_str = reason.into();
         self.is_active.store(healthy, Ordering::SeqCst);
-        self.event_buffer.emit(
-            DiagnosticEvent::new(
-                self.event_buffer.clock().monotonic_nanos(),
-                self.event_buffer.clock().wall_clock_nanos(),
-                &self.stream_id,
-                DiagnosticStage::HealthTransition,
-                self.source_transport,
-                0,
-            )
-            .with_reason(format!("{state_str}: {reason_str}")),
-        );
+        let mut ev = DiagnosticEvent::new(
+            self.event_buffer.clock().monotonic_nanos(),
+            self.event_buffer.clock().wall_clock_nanos(),
+            &self.stream_id,
+            DiagnosticStage::HealthTransition,
+            self.source_transport,
+            0,
+        )
+        .with_instance_id(self.instance_id.as_str())
+        .with_reason(format!("{state_str}: {reason_str}"));
+        if let Some(ref iface) = self.logical_interface {
+            ev = ev.with_logical_interface(iface.as_str());
+        }
+        self.event_buffer.emit(ev);
     }
 
     /// Returns true if this runner's threads are active and not in shutdown.
