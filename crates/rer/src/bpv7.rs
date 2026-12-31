@@ -1164,7 +1164,15 @@ impl<'a> CborCursor<'a> {
 
         let (major, val) = self.read_header()?;
         match major {
-            0 | 1 | 7 => Ok(()),
+            0 | 1 => Ok(()),
+            7 => {
+                if val.is_none() {
+                    return Err(Bpv7ParseError::MalformedCbor(
+                        "unexpected CBOR break code (0xFF)".into(),
+                    ));
+                }
+                Ok(())
+            }
             2 | 3 => {
                 if let Some(len) = val {
                     let len_usize = usize::try_from(len).map_err(|_| {
@@ -1177,7 +1185,23 @@ impl<'a> CborCursor<'a> {
                             self.read_byte()?;
                             break;
                         }
-                        self.skip_item(depth + 1)?;
+                        let (chunk_major, chunk_len) = self.read_header()?;
+                        let Some(len) = chunk_len else {
+                            return Err(Bpv7ParseError::MalformedCbor(
+                                "nested indefinite-length string chunk not allowed".into(),
+                            ));
+                        };
+                        if chunk_major != major {
+                            return Err(Bpv7ParseError::MalformedCbor(format!(
+                                "indefinite-length string chunk major type mismatch: expected {major}, got {chunk_major}"
+                            )));
+                        }
+                        let len_usize = usize::try_from(len).map_err(|_| {
+                            Bpv7ParseError::MalformedCbor(
+                                "string length exceeds platform usize".into(),
+                            )
+                        })?;
+                        self.read_exact(len_usize)?;
                     }
                 }
                 Ok(())
@@ -1217,6 +1241,12 @@ impl<'a> CborCursor<'a> {
                         if self.peek_byte()? == 0xFF {
                             self.read_byte()?;
                             break;
+                        }
+                        self.skip_item(depth + 1)?;
+                        if self.peek_byte()? == 0xFF {
+                            return Err(Bpv7ParseError::MalformedCbor(
+                                "odd number of items in indefinite-length map".into(),
+                            ));
                         }
                         self.skip_item(depth + 1)?;
                     }
@@ -1306,9 +1336,12 @@ fn encode_cbor_byte_string_header(len: usize, buf: &mut Vec<u8>) {
     } else if len <= 0xFFFF {
         buf.push(0x40 | 25);
         buf.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
+    } else if len <= 0xFFFF_FFFF {
         buf.push(0x40 | 26);
         buf.extend_from_slice(&(len as u32).to_be_bytes());
+    } else {
+        buf.push(0x40 | 27);
+        buf.extend_from_slice(&(len as u64).to_be_bytes());
     }
 }
 
@@ -1342,7 +1375,9 @@ fn encode_cbor_eid(eid: &EndpointId, buf: &mut Vec<u8>) {
         }
         EndpointScheme::Other(code) => {
             encode_cbor_uint(code, buf);
-            encode_cbor_text_string(&eid.uri, buf);
+            let prefix = format!("scheme-{code}:");
+            let ssp = eid.uri.strip_prefix(&prefix).unwrap_or(eid.as_str());
+            encode_cbor_text_string(ssp, buf);
         }
     }
 }
@@ -1670,5 +1705,152 @@ mod tests {
             assert_eq!(parsed_corrupt.is_crc_valid(), Some(false));
             assert!(!parsed_corrupt.check_crc());
         }
+    }
+
+    #[test]
+    fn test_eid_round_trip_edge_cases() {
+        let mut buf = Vec::new();
+        let other = EndpointId {
+            uri: "scheme-99:custom/node".to_string(),
+            scheme: EndpointScheme::Other(99),
+        };
+        encode_cbor_eid(&other, &mut buf);
+        let parsed = read_eid(&mut CborCursor::new(&buf)).expect("other EID must decode");
+        assert_eq!(parsed, other);
+
+        // dtn:none encodes canonically as [1, 0]
+        let mut dtn_none_buf = Vec::new();
+        encode_cbor_eid(&EndpointId::dtn("none"), &mut dtn_none_buf);
+        assert_eq!(dtn_none_buf, vec![0x82, 0x01, 0x00]);
+        let parsed_none =
+            read_eid(&mut CborCursor::new(&dtn_none_buf)).expect("dtn:none must decode");
+        assert!(parsed_none.is_dtn_none());
+
+        // dtn://empty normalized to dtn:none when empty
+        let mut empty_dtn = Vec::new();
+        encode_cbor_eid(&EndpointId::dtn(""), &mut empty_dtn);
+        assert_eq!(empty_dtn, vec![0x82, 0x01, 0x00]);
+
+        // ipn round-trip
+        let ipn = EndpointId::ipn(u64::MAX, 42);
+        let mut ipn_buf = Vec::new();
+        encode_cbor_eid(&ipn, &mut ipn_buf);
+        let parsed_ipn = read_eid(&mut CborCursor::new(&ipn_buf)).expect("ipn EID must decode");
+        assert_eq!(parsed_ipn, ipn);
+    }
+
+    #[test]
+    fn test_malformed_bpv7_fragments() {
+        // 1. Fragment flag set, but array declares only 8 items instead of 10
+        let mut bad_count = Vec::new();
+        encode_cbor_array_header(8, &mut bad_count);
+        encode_cbor_uint(7, &mut bad_count);
+        encode_cbor_uint(BUNDLE_IS_FRAGMENT, &mut bad_count);
+        encode_cbor_uint(0, &mut bad_count);
+        encode_cbor_eid(&EndpointId::dtn_none(), &mut bad_count);
+        encode_cbor_eid(&EndpointId::dtn_none(), &mut bad_count);
+        encode_cbor_eid(&EndpointId::dtn_none(), &mut bad_count);
+        encode_cbor_array_header(2, &mut bad_count);
+        encode_cbor_uint(1, &mut bad_count);
+        encode_cbor_uint(1, &mut bad_count);
+        encode_cbor_uint(1000, &mut bad_count);
+        assert!(matches!(
+            parse_primary_block(&bad_count),
+            Err(Bpv7ParseError::InvalidBlock(_))
+        ));
+
+        // 2. Fragment declares 10 items, but fragment_offset is missing (truncated)
+        let mut truncated_frag = Vec::new();
+        encode_cbor_array_header(10, &mut truncated_frag);
+        encode_cbor_uint(7, &mut truncated_frag);
+        encode_cbor_uint(BUNDLE_IS_FRAGMENT, &mut truncated_frag);
+        encode_cbor_uint(0, &mut truncated_frag);
+        encode_cbor_eid(&EndpointId::ipn(1, 1), &mut truncated_frag);
+        encode_cbor_eid(&EndpointId::ipn(2, 1), &mut truncated_frag);
+        encode_cbor_eid(&EndpointId::dtn_none(), &mut truncated_frag);
+        encode_cbor_array_header(2, &mut truncated_frag);
+        encode_cbor_uint(10, &mut truncated_frag);
+        encode_cbor_uint(0, &mut truncated_frag);
+        encode_cbor_uint(60000, &mut truncated_frag);
+        assert!(parse_primary_block(&truncated_frag)
+            .unwrap_err()
+            .is_truncated());
+
+        // 3. Fragment declares 10 items, but fragment_offset is a text string instead of uint
+        let mut wrong_type_frag = truncated_frag.clone();
+        encode_cbor_text_string("bad", &mut wrong_type_frag);
+        encode_cbor_uint(100, &mut wrong_type_frag);
+        assert!(matches!(
+            parse_primary_block(&wrong_type_frag),
+            Err(Bpv7ParseError::MalformedCbor(_))
+        ));
+
+        // 4. Indefinite-length fragment hits break before fragment fields
+        let mut indef_frag = vec![0x9F];
+        encode_cbor_uint(7, &mut indef_frag);
+        encode_cbor_uint(BUNDLE_IS_FRAGMENT, &mut indef_frag);
+        encode_cbor_uint(0, &mut indef_frag);
+        encode_cbor_eid(&EndpointId::dtn_none(), &mut indef_frag);
+        encode_cbor_eid(&EndpointId::dtn_none(), &mut indef_frag);
+        encode_cbor_eid(&EndpointId::dtn_none(), &mut indef_frag);
+        encode_cbor_array_header(2, &mut indef_frag);
+        encode_cbor_uint(10, &mut indef_frag);
+        encode_cbor_uint(0, &mut indef_frag);
+        encode_cbor_uint(60000, &mut indef_frag);
+        indef_frag.push(0xFF);
+        assert!(matches!(
+            parse_primary_block(&indef_frag),
+            Err(Bpv7ParseError::MalformedCbor(_))
+        ));
+
+        // 5. Fragment with CRC-16 declared but wrong CRC byte length
+        let mut bad_crc_len = Vec::new();
+        encode_cbor_array_header(11, &mut bad_crc_len);
+        encode_cbor_uint(7, &mut bad_crc_len);
+        encode_cbor_uint(BUNDLE_IS_FRAGMENT, &mut bad_crc_len);
+        encode_cbor_uint(1, &mut bad_crc_len); // CRC-16 expects 2 bytes
+        encode_cbor_eid(&EndpointId::ipn(1, 1), &mut bad_crc_len);
+        encode_cbor_eid(&EndpointId::ipn(2, 1), &mut bad_crc_len);
+        encode_cbor_eid(&EndpointId::dtn_none(), &mut bad_crc_len);
+        encode_cbor_array_header(2, &mut bad_crc_len);
+        encode_cbor_uint(10, &mut bad_crc_len);
+        encode_cbor_uint(0, &mut bad_crc_len);
+        encode_cbor_uint(60000, &mut bad_crc_len);
+        encode_cbor_uint(0, &mut bad_crc_len); // offset
+        encode_cbor_uint(100, &mut bad_crc_len); // total ADU
+        encode_cbor_byte_string_header(1, &mut bad_crc_len);
+        bad_crc_len.push(0xAA);
+        assert!(matches!(
+            parse_primary_block(&bad_crc_len),
+            Err(Bpv7ParseError::MalformedCbor(_))
+        ));
+    }
+
+    #[test]
+    fn test_cbor_canonical_edge_cases() {
+        // Standalone break code 0xFF must be MalformedCbor (not NotBpv7)
+        assert_eq!(evaluate_payload(&[0xFF]), BundleParseStatus::MalformedCbor);
+
+        // Indefinite-length map with odd number of items must be MalformedCbor
+        let odd_map = [0xBF, 0x01, 0xFF];
+        assert_eq!(evaluate_payload(&odd_map), BundleParseStatus::MalformedCbor);
+
+        // Valid indefinite-length map with even items is well-formed non-BPv7 CBOR
+        let even_map = [0xBF, 0x01, 0x02, 0xFF];
+        assert_eq!(evaluate_payload(&even_map), BundleParseStatus::NotBpv7);
+
+        // Indefinite-length byte string containing a text string chunk must fail
+        let bad_indef_bstr = [0x5F, 0x61, b'a', 0xFF];
+        assert_eq!(
+            evaluate_payload(&bad_indef_bstr),
+            BundleParseStatus::MalformedCbor
+        );
+
+        // Valid indefinite-length byte string with definite byte string chunks succeeds
+        let good_indef_bstr = [0x5F, 0x41, 0x01, 0x42, 0x02, 0x03, 0xFF];
+        assert_eq!(
+            evaluate_payload(&good_indef_bstr),
+            BundleParseStatus::NotBpv7
+        );
     }
 }
