@@ -34,14 +34,20 @@ pub enum FaultType {
     Jitter,
     /// Out-of-order packet reordering simulation
     Reorder,
+    /// Packet duplication simulation
+    Duplicate,
     /// Transport disconnection and reconnection
     Disconnect,
     /// Artificially throttled reader generating backpressure
     SlowReader,
+    /// Artificially throttled writer pacing ingress traffic
+    SlowWriter,
     /// High-rate burst exceeding queue buffer capacity
     Saturation,
     /// Mid-stream relay shutdown and recovery restart
     Restart,
+    /// Persistent unavailable destination reporting failures without crashing
+    UnavailableDestination,
 }
 
 impl FaultType {
@@ -52,24 +58,30 @@ impl FaultType {
             FaultType::Delay => "delay",
             FaultType::Jitter => "jitter",
             FaultType::Reorder => "reorder",
+            FaultType::Duplicate => "duplicate",
             FaultType::Disconnect => "disconnect",
             FaultType::SlowReader => "slow-reader",
+            FaultType::SlowWriter => "slow-writer",
             FaultType::Saturation => "saturation",
             FaultType::Restart => "restart",
+            FaultType::UnavailableDestination => "unavailable-destination",
         }
     }
 
-    /// All eight supported fault-injection scenarios.
+    /// All supported fault-injection scenarios.
     pub fn all() -> &'static [FaultType] {
         &[
             FaultType::Loss,
             FaultType::Delay,
             FaultType::Jitter,
             FaultType::Reorder,
+            FaultType::Duplicate,
             FaultType::Disconnect,
             FaultType::SlowReader,
+            FaultType::SlowWriter,
             FaultType::Saturation,
             FaultType::Restart,
+            FaultType::UnavailableDestination,
         ]
     }
 }
@@ -104,14 +116,17 @@ impl FaultInjectionRunner {
             FaultType::Delay => Self::run_delay(43, 20, 25),
             FaultType::Jitter => Self::run_jitter(44, 25, 20, 10),
             FaultType::Reorder => Self::run_reorder(45, 30, 0.4),
+            FaultType::Duplicate => Self::run_duplicate(50, 40, 0.35),
             FaultType::Disconnect => Self::run_disconnect(46, 20),
             FaultType::SlowReader => Self::run_slow_reader(47, 40, 20),
+            FaultType::SlowWriter => Self::run_slow_writer(51, 15, 10),
             FaultType::Saturation => Self::run_saturation(48, 60, 10, DropPolicy::DropOldest),
             FaultType::Restart => Self::run_restart(49, 15, 15),
+            FaultType::UnavailableDestination => Self::run_unavailable_destination(52, 15),
         }
     }
 
-    /// Executes all 8 fault-injection scenarios sequentially.
+    /// Executes all fault-injection scenarios sequentially.
     pub fn run_all() -> io::Result<Vec<FaultScenarioResult>> {
         let mut results = Vec::new();
         for &scenario in FaultType::all() {
@@ -822,6 +837,260 @@ instances:
             packets_sent: count_pre + count_post,
             packets_received: rx_post,
             fault_events_count: 1, // 1 restart event
+            duration_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Scenario 9: Packet Duplication.
+    /// Verifies duplicate packets are detected, counted accurately, and payloads remain intact.
+    pub fn run_duplicate(
+        seed: u64,
+        count: u64,
+        duplicate_rate: f64,
+    ) -> io::Result<FaultScenarioResult> {
+        let start = Instant::now();
+        let receiver_socket = UdpSocket::bind("127.0.0.1:0")?;
+        let recv_port = receiver_socket.local_addr()?.port();
+
+        let stop_proxy = Arc::new(AtomicBool::new(false));
+        let proxy_socket = UdpSocket::bind("127.0.0.1:0")?;
+        let proxy_port = proxy_socket.local_addr()?.port();
+        let forward_addr = format!("127.0.0.1:{}", recv_port);
+
+        let stop_flag = stop_proxy.clone();
+        let proxy_handle = thread::spawn(move || {
+            let config = ImpairmentConfig {
+                seed,
+                loss_rate: 0.0,
+                duplicate_rate,
+                reorder_rate: 0.0,
+                delay_ms: 0,
+                jitter_ms: 0,
+                ..Default::default()
+            };
+            let mut channel = SimulatedChannel::new(config);
+            let _ = channel.forward_udp_loop(&proxy_socket, &forward_addr, stop_flag);
+        });
+
+        let mut receiver = TrafficReceiver::new(Some(count), None);
+        let recv_handle = thread::spawn(move || {
+            receiver.listen_udp(&receiver_socket, Duration::from_millis(1500))
+        });
+
+        let mut generator = TrafficGenerator::new(GeneratorConfig {
+            seed,
+            packet_size: 128,
+            rate: Some(200.0),
+            burst: None,
+            duration: None,
+            count: Some(count),
+        });
+        generator.run_udp(&format!("127.0.0.1:{}", proxy_port))?;
+
+        let report = recv_handle
+            .join()
+            .map_err(|_| io::Error::other("receiver thread panicked"))??;
+        stop_proxy.store(true, Ordering::Relaxed);
+        let _ = proxy_handle.join();
+
+        let passed = report.received_count == count + report.duplicate_count
+            && report.duplicate_count > 0
+            && report.corrupted_count == 0;
+
+        Ok(FaultScenarioResult {
+            scenario: FaultType::Duplicate,
+            passed,
+            details: format!(
+                "Duplicate scenario (duplicate_rate={}): received {} (sent {}), duplicates {}, corrupted {}",
+                duplicate_rate,
+                report.received_count,
+                count,
+                report.duplicate_count,
+                report.corrupted_count
+            ),
+            packets_sent: count,
+            packets_received: report.received_count,
+            fault_events_count: report.duplicate_count,
+            duration_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Scenario 10: Slow Writer.
+    /// Exercises a deliberately paced/throttled writer emitting packets into a relay,
+    /// verifying all packets arrive intact without loss, corruption, or premature timeout.
+    pub fn run_slow_writer(
+        _seed: u64,
+        count: u64,
+        write_delay_ms: u64,
+    ) -> io::Result<FaultScenarioResult> {
+        let start = Instant::now();
+        let dest_socket = UdpSocket::bind("127.0.0.1:0")?;
+        let dest_port = dest_socket.local_addr()?.port();
+        dest_socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+
+        let relay_socket = UdpSocket::bind("127.0.0.1:0")?;
+        let relay_port = relay_socket.local_addr()?.port();
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "fault-slow-writer-relay"
+    streams:
+      - id: "slow-writer-stream"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{relay_port}"
+        destination:
+          transport: "udp"
+          address: "127.0.0.1:{dest_port}"
+"#
+        );
+
+        let cfg = Config::from_yaml_str(&yaml)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{:?}", e)))?;
+        let mut sockets = HashMap::new();
+        sockets.insert(
+            "slow-writer-stream".to_string(),
+            PreboundSocket::Udp(relay_socket),
+        );
+        let relay = Relay::start_with_sockets(&cfg, DiagnosticBuffer::new(1024), sockets)
+            .map_err(|e| io::Error::other(format!("relay start error: {}", e)))?;
+
+        let recv_handle = thread::spawn(move || -> u64 {
+            let mut buf = [0u8; 2048];
+            let mut received = 0u64;
+            while received < count {
+                match dest_socket.recv_from(&mut buf) {
+                    Ok((_n, _)) => received += 1,
+                    Err(ref e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            received
+        });
+
+        let sender = UdpSocket::bind("127.0.0.1:0")?;
+        let target = format!("127.0.0.1:{}", relay_port);
+        for i in 0..count {
+            let pkt = format!("slow-writer-{:04}", i);
+            sender.send_to(pkt.as_bytes(), &target)?;
+            if i + 1 < count {
+                thread::sleep(Duration::from_millis(write_delay_ms));
+            }
+        }
+
+        let received = recv_handle
+            .join()
+            .map_err(|_| io::Error::other("receiver thread panicked"))?;
+        relay.stop();
+
+        let elapsed = start.elapsed();
+        let min_expected_ms = write_delay_ms.saturating_mul(count.saturating_sub(1)) / 2;
+        let passed = received == count && elapsed.as_millis() as u64 >= min_expected_ms;
+
+        Ok(FaultScenarioResult {
+            scenario: FaultType::SlowWriter,
+            passed,
+            details: format!(
+                "SlowWriter scenario (write_delay_ms={}): received {}/{}, elapsed {}ms",
+                write_delay_ms,
+                received,
+                count,
+                elapsed.as_millis()
+            ),
+            packets_sent: count,
+            packets_received: received,
+            fault_events_count: count,
+            duration_ms: elapsed.as_millis() as u64,
+        })
+    }
+
+    /// Scenario 11: Unavailable Destination.
+    /// Sends traffic to a relay whose TCP destination remains unreachable for the entire run,
+    /// verifying destination errors and diagnostic failure events are recorded without crashing.
+    pub fn run_unavailable_destination(_seed: u64, count: u64) -> io::Result<FaultScenarioResult> {
+        let start = Instant::now();
+        let dest_port = {
+            let l = TcpListener::bind("127.0.0.1:0")?;
+            l.local_addr()?.port()
+        }; // Immediately dropped so destination stays unavailable
+
+        let relay_socket = UdpSocket::bind("127.0.0.1:0")?;
+        let relay_port = relay_socket.local_addr()?.port();
+
+        let yaml = format!(
+            r#"
+version: "1"
+instances:
+  - id: "fault-unavailable-dest-relay"
+    streams:
+      - id: "unavail-stream"
+        source:
+          transport: "udp"
+          address: "127.0.0.1:{relay_port}"
+        destination:
+          transport: "tcp"
+          address: "127.0.0.1:{dest_port}"
+"#
+        );
+
+        let cfg = Config::from_yaml_str(&yaml)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{:?}", e)))?;
+        let mut sockets = HashMap::new();
+        sockets.insert(
+            "unavail-stream".to_string(),
+            PreboundSocket::Udp(relay_socket),
+        );
+        let diag_buf = DiagnosticBuffer::new(1024);
+        let relay = Relay::start_with_sockets(&cfg, diag_buf.clone(), sockets)
+            .map_err(|e| io::Error::other(format!("relay start error: {}", e)))?;
+
+        let sender = UdpSocket::bind("127.0.0.1:0")?;
+        let target = format!("127.0.0.1:{}", relay_port);
+        for i in 0..count {
+            let pkt = format!("unavail-{:04}", i);
+            let _ = sender.send_to(pkt.as_bytes(), &target);
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if let Some(s) = relay.stream_stats("unavail-stream") {
+                if s.destination_errors > 0 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let stats = relay.stream_stats("unavail-stream");
+        let snapshot = diag_buf.snapshot();
+        relay.stop();
+
+        let dest_errors = stats.map(|s| s.destination_errors).unwrap_or(0);
+        let forwarded = stats.map(|s| s.forwarded_packets).unwrap_or(0);
+        let failure_events = snapshot
+            .events
+            .iter()
+            .filter(|e| e.stage == crate::diagnostics::DiagnosticStage::Failure)
+            .count() as u64;
+        let passed = dest_errors > 0 && forwarded == 0 && failure_events > 0;
+
+        Ok(FaultScenarioResult {
+            scenario: FaultType::UnavailableDestination,
+            passed,
+            details: format!(
+                "UnavailableDestination scenario: forwarded {}, destination_errors {}, failure_events {}",
+                forwarded, dest_errors, failure_events
+            ),
+            packets_sent: count,
+            packets_received: forwarded,
+            fault_events_count: dest_errors,
             duration_ms: start.elapsed().as_millis() as u64,
         })
     }

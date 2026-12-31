@@ -1603,12 +1603,17 @@ fn run_fault_injection_cli(args: FaultInjectionArgs) -> ExitCode {
         "delay" => scenarios.push(FaultType::Delay),
         "jitter" => scenarios.push(FaultType::Jitter),
         "reorder" => scenarios.push(FaultType::Reorder),
+        "duplicate" => scenarios.push(FaultType::Duplicate),
         "disconnect" => scenarios.push(FaultType::Disconnect),
         "slow-reader" | "slow_reader" => scenarios.push(FaultType::SlowReader),
+        "slow-writer" | "slow_writer" => scenarios.push(FaultType::SlowWriter),
         "saturation" => scenarios.push(FaultType::Saturation),
         "restart" => scenarios.push(FaultType::Restart),
+        "unavailable-destination" | "unavailable_destination" => {
+            scenarios.push(FaultType::UnavailableDestination)
+        }
         other => {
-            eprintln!("Unknown fault scenario '{}'. Valid scenarios: loss, delay, jitter, reorder, disconnect, slow-reader, saturation, restart, all", other);
+            eprintln!("Unknown fault scenario '{}'. Valid scenarios: loss, delay, jitter, reorder, duplicate, disconnect, slow-reader, slow-writer, saturation, restart, unavailable-destination, all", other);
             return ExitCode::from(1);
         }
     }

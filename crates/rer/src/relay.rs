@@ -610,11 +610,25 @@ pub struct StreamStatsSnapshot {
     pub validation_errors: u64,
 }
 
+fn attach_stream_metadata(
+    mut ev: DiagnosticEvent,
+    instance_id: &str,
+    logical_interface: Option<&str>,
+) -> DiagnosticEvent {
+    ev = ev.with_instance_id(instance_id);
+    if let Some(iface) = logical_interface {
+        ev = ev.with_logical_interface(iface);
+    }
+    ev
+}
+
 /// Connection manager for a TCP destination supporting reconnection with backoff and timeouts.
 struct TcpDestinationConnection {
     address: String,
     config_path: String,
     stream_id: String,
+    instance_id: String,
+    logical_interface: Option<String>,
     event_buffer: DiagnosticBuffer,
     framing: FramingMode,
     stream: Option<TcpStream>,
@@ -631,6 +645,8 @@ impl TcpDestinationConnection {
         address: String,
         config_path: String,
         stream_id: String,
+        instance_id: String,
+        logical_interface: Option<String>,
         event_buffer: DiagnosticBuffer,
         framing: FramingMode,
     ) -> Self {
@@ -638,6 +654,8 @@ impl TcpDestinationConnection {
             address,
             config_path,
             stream_id,
+            instance_id,
+            logical_interface,
             event_buffer,
             framing,
             stream: None,
@@ -648,6 +666,14 @@ impl TcpDestinationConnection {
             write_timeout: Duration::from_millis(500),
             next_connect_attempt: None,
         }
+    }
+
+    fn attach_metadata(&self, mut ev: DiagnosticEvent) -> DiagnosticEvent {
+        ev = ev.with_instance_id(self.instance_id.as_str());
+        if let Some(ref iface) = self.logical_interface {
+            ev = ev.with_logical_interface(iface.as_str());
+        }
+        ev
     }
 
     fn try_connect(&mut self, stats: &StreamStats) -> bool {
@@ -674,21 +700,23 @@ impl TcpDestinationConnection {
                         e
                     );
                     self.event_buffer.emit(
-                        DiagnosticEvent::new(
-                            self.event_buffer.clock().monotonic_nanos(),
-                            self.event_buffer.clock().wall_clock_nanos(),
-                            &self.stream_id,
-                            DiagnosticStage::Failure,
-                            TransportType::Tcp,
-                            0,
-                        )
-                        .with_destination(format_endpoint(&self.address))
-                        .with_reason(format!(
-                            "Address resolution error for '{}' ('{}'): {}",
-                            self.config_path,
-                            format_endpoint(&self.address),
-                            e
-                        )),
+                        self.attach_metadata(
+                            DiagnosticEvent::new(
+                                self.event_buffer.clock().monotonic_nanos(),
+                                self.event_buffer.clock().wall_clock_nanos(),
+                                &self.stream_id,
+                                DiagnosticStage::Failure,
+                                TransportType::Tcp,
+                                0,
+                            )
+                            .with_destination(format_endpoint(&self.address))
+                            .with_reason(format!(
+                                "Address resolution error for '{}' ('{}'): {}",
+                                self.config_path,
+                                format_endpoint(&self.address),
+                                e
+                            )),
+                        ),
                     );
                     return false;
                 }
@@ -717,21 +745,23 @@ impl TcpDestinationConnection {
                     e
                 );
                 self.event_buffer.emit(
-                    DiagnosticEvent::new(
-                        self.event_buffer.clock().monotonic_nanos(),
-                        self.event_buffer.clock().wall_clock_nanos(),
-                        &self.stream_id,
-                        DiagnosticStage::Failure,
-                        TransportType::Tcp,
-                        0,
-                    )
-                    .with_destination(format_endpoint(&self.address))
-                    .with_reason(format!(
-                        "Connect error to '{}' (backoff {:?}): {}",
-                        format_endpoint(&self.address),
-                        wait,
-                        e
-                    )),
+                    self.attach_metadata(
+                        DiagnosticEvent::new(
+                            self.event_buffer.clock().monotonic_nanos(),
+                            self.event_buffer.clock().wall_clock_nanos(),
+                            &self.stream_id,
+                            DiagnosticStage::Failure,
+                            TransportType::Tcp,
+                            0,
+                        )
+                        .with_destination(format_endpoint(&self.address))
+                        .with_reason(format!(
+                            "Connect error to '{}' (backoff {:?}): {}",
+                            format_endpoint(&self.address),
+                            wait,
+                            e
+                        )),
+                    ),
                 );
                 false
             }
@@ -797,16 +827,18 @@ impl TcpDestinationConnection {
                 stats.backpressure_events.fetch_add(1, Ordering::SeqCst);
                 stats.destination_errors.fetch_add(1, Ordering::SeqCst);
                 self.event_buffer.emit(
-                    DiagnosticEvent::new(
-                        self.event_buffer.clock().monotonic_nanos(),
-                        self.event_buffer.clock().wall_clock_nanos(),
-                        &self.stream_id,
-                        DiagnosticStage::Failure,
-                        TransportType::Tcp,
-                        payload.len() as u64,
-                    )
-                    .with_destination(format_endpoint(&self.address))
-                    .with_reason("tcp slow reader backpressure / write timeout"),
+                    self.attach_metadata(
+                        DiagnosticEvent::new(
+                            self.event_buffer.clock().monotonic_nanos(),
+                            self.event_buffer.clock().wall_clock_nanos(),
+                            &self.stream_id,
+                            DiagnosticStage::Failure,
+                            TransportType::Tcp,
+                            payload.len() as u64,
+                        )
+                        .with_destination(format_endpoint(&self.address))
+                        .with_reason("tcp slow reader backpressure / write timeout"),
+                    ),
                 );
                 Err(io::Error::new(
                     e.kind(),
@@ -821,16 +853,18 @@ impl TcpDestinationConnection {
                 self.backoff = (self.backoff * 2).min(self.max_backoff);
                 self.next_connect_attempt = Some(Instant::now() + wait);
                 self.event_buffer.emit(
-                    DiagnosticEvent::new(
-                        self.event_buffer.clock().monotonic_nanos(),
-                        self.event_buffer.clock().wall_clock_nanos(),
-                        &self.stream_id,
-                        DiagnosticStage::Failure,
-                        TransportType::Tcp,
-                        payload.len() as u64,
-                    )
-                    .with_destination(format_endpoint(&self.address))
-                    .with_reason(format!("TCP write error: {e}")),
+                    self.attach_metadata(
+                        DiagnosticEvent::new(
+                            self.event_buffer.clock().monotonic_nanos(),
+                            self.event_buffer.clock().wall_clock_nanos(),
+                            &self.stream_id,
+                            DiagnosticStage::Failure,
+                            TransportType::Tcp,
+                            payload.len() as u64,
+                        )
+                        .with_destination(format_endpoint(&self.address))
+                        .with_reason(format!("TCP write error: {e}")),
+                    ),
                 );
                 Err(e)
             }
@@ -3192,6 +3226,8 @@ pub enum PreboundSocket {
 /// Active forwarding runner for a single stream (UDP or TCP).
 pub struct StreamRunner {
     pub stream_id: String,
+    instance_id: String,
+    logical_interface: Option<String>,
     pub stats: Arc<StreamStats>,
     pub event_buffer: DiagnosticBuffer,
     pub mode: OperationalMode,
@@ -3276,6 +3312,15 @@ impl StreamRunner {
         prebound_socket: Option<PreboundSocket>,
     ) -> io::Result<Self> {
         let stream_id = stream.id.clone();
+        let instance_id = instance.id.clone();
+        let logical_interface = instance
+            .logical_interfaces
+            .iter()
+            .find(|iface| {
+                iface.tx_stream.as_deref() == Some(stream_id.as_str())
+                    || iface.rx_stream.as_deref() == Some(stream_id.as_str())
+            })
+            .map(|iface| iface.id.clone());
         let stats = Arc::new(StreamStats::default());
         let source_path = format!("{stream_prefix}.source.address");
         let mode = instance.mode;
@@ -3407,6 +3452,8 @@ impl StreamRunner {
                 recv_socket.set_read_timeout(Some(Duration::from_millis(100)))?;
 
                 let recv_stream_id = stream_id.clone();
+                let recv_instance_id = instance_id.clone();
+                let recv_logical_interface = logical_interface.clone();
                 let recv_stats = Arc::clone(&stats);
                 let recv_shutdown = Arc::clone(&shutdown_flag);
                 let recv_queue = Arc::clone(&queue);
@@ -3636,6 +3683,10 @@ impl StreamRunner {
                                 let extracted_ccsds_flags = ccsds_info.flags;
 
                                 let attach_diag = |mut ev: DiagnosticEvent| -> DiagnosticEvent {
+                                    ev = ev.with_instance_id(recv_instance_id.as_str());
+                                    if let Some(ref iface) = recv_logical_interface {
+                                        ev = ev.with_logical_interface(iface.as_str());
+                                    }
                                     if let Some(s) = extracted_seq {
                                         ev = ev.with_sequence_number(s);
                                     }
@@ -3852,7 +3903,7 @@ impl StreamRunner {
                                 match push_result {
                                     PushResult::Enqueued => {
                                         if recv_event_buffer.should_emit_packet_events() {
-                                            recv_event_buffer.emit(
+                                            recv_event_buffer.emit(attach_diag(
                                                 DiagnosticEvent::new(
                                                     recv_event_buffer.clock().monotonic_nanos(),
                                                     recv_event_buffer.clock().wall_clock_nanos(),
@@ -3863,7 +3914,7 @@ impl StreamRunner {
                                                 )
                                                 .with_source(&src_endpoint)
                                                 .with_destination(&recv_primary_dest),
-                                            );
+                                            ));
                                         }
                                         recv_condvar.notify_one();
                                     }
@@ -3941,7 +3992,7 @@ impl StreamRunner {
                                     "[stream {}] Socket receive error: {}",
                                     recv_stream_id, e
                                 );
-                                recv_event_buffer.emit(
+                                recv_event_buffer.emit(attach_stream_metadata(
                                     DiagnosticEvent::new(
                                         recv_event_buffer.clock().monotonic_nanos(),
                                         recv_event_buffer.clock().wall_clock_nanos(),
@@ -3951,7 +4002,9 @@ impl StreamRunner {
                                         0,
                                     )
                                     .with_reason(format!("Socket receive error: {e}")),
-                                );
+                                    recv_instance_id.as_str(),
+                                    recv_logical_interface.as_deref(),
+                                ));
                             }
                         }
                     }
@@ -3978,6 +4031,8 @@ impl StreamRunner {
                 let ltp_config_for_tcp = stream.inspection.as_ref().and_then(|i| i.ltp.clone());
                 let srt_config_for_tcp = stream.inspection.as_ref().and_then(|i| i.srt.clone());
                 let recv_stream_id = stream_id.clone();
+                let recv_instance_id = instance_id.clone();
+                let recv_logical_interface = logical_interface.clone();
                 let recv_stats = Arc::clone(&stats);
                 let recv_shutdown = Arc::clone(&shutdown_flag);
                 let recv_queue = Arc::clone(&queue);
@@ -4033,7 +4088,7 @@ impl StreamRunner {
                                                 "[stream {}] Rejected TCP client {}: max_tcp_clients ({}) reached",
                                                 recv_stream_id, src_endpoint, max_tcp_clients
                                             );
-                                            recv_event_buffer.emit(
+                                            recv_event_buffer.emit(attach_stream_metadata(
                                                 DiagnosticEvent::new(
                                                     recv_event_buffer.clock().monotonic_nanos(),
                                                     recv_event_buffer.clock().wall_clock_nanos(),
@@ -4046,7 +4101,9 @@ impl StreamRunner {
                                                 .with_reason(format!(
                                                     "TCP client rejected: max_tcp_clients ({max_tcp_clients}) reached"
                                                 )),
-                                            );
+                                                recv_instance_id.as_str(),
+                                                recv_logical_interface.as_deref(),
+                                            ));
                                             drop(client_stream);
                                             continue;
                                         }
@@ -4061,6 +4118,8 @@ impl StreamRunner {
                                         let cl_condvar = Arc::clone(&recv_condvar);
                                         let cl_event_buffer = recv_event_buffer.clone();
                                         let cl_stream_id = recv_stream_id.clone();
+                                        let cl_instance_id = recv_instance_id.clone();
+                                        let cl_logical_interface = recv_logical_interface.clone();
                                         let cl_primary_dest = recv_primary_dest.clone();
                                         let cl_seq_tracker = Arc::clone(&recv_seq_tracker);
                                         let cl_source_framing = source_framing;
@@ -4295,6 +4354,10 @@ impl StreamRunner {
                                                             ccsds_info.flags;
 
                                                         let attach_diag = |mut ev: DiagnosticEvent| -> DiagnosticEvent {
+                                                            ev = ev.with_instance_id(cl_instance_id.as_str());
+                                                            if let Some(ref iface) = cl_logical_interface {
+                                                                ev = ev.with_logical_interface(iface.as_str());
+                                                            }
                                                             if let Some(s) = extracted_seq {
                                                                 ev = ev.with_sequence_number(s);
                                                             }
@@ -4503,7 +4566,7 @@ impl StreamRunner {
                                                                 if cl_event_buffer
                                                                     .should_emit_packet_events()
                                                                 {
-                                                                    cl_event_buffer.emit(
+                                                                    cl_event_buffer.emit(attach_diag(
                                                                         DiagnosticEvent::new(
                                                                             cl_event_buffer.clock().monotonic_nanos(),
                                                                             cl_event_buffer.clock().wall_clock_nanos(),
@@ -4514,7 +4577,7 @@ impl StreamRunner {
                                                                         )
                                                                         .with_source(&src_endpoint)
                                                                         .with_destination(&cl_primary_dest),
-                                                                    );
+                                                                    ));
                                                                 }
                                                                 cl_condvar.notify_one();
                                                             }
@@ -4632,7 +4695,7 @@ impl StreamRunner {
                                                         cl_stats
                                                             .drops_oversized
                                                             .fetch_add(1, Ordering::Relaxed);
-                                                        cl_event_buffer.emit(
+                                                        cl_event_buffer.emit(attach_stream_metadata(
                                                             DiagnosticEvent::new(
                                                                 cl_event_buffer.clock().monotonic_nanos(),
                                                                 cl_event_buffer.clock().wall_clock_nanos(),
@@ -4646,7 +4709,9 @@ impl StreamRunner {
                                                             .with_reason(format!(
                                                                 "Dropped oversized frame (> max {max_packet_size})"
                                                             )),
-                                                        );
+                                                            cl_instance_id.as_str(),
+                                                            cl_logical_interface.as_deref(),
+                                                        ));
                                                         break;
                                                     }
                                                     Err(e) => {
@@ -4654,22 +4719,26 @@ impl StreamRunner {
                                                             .socket_errors
                                                             .fetch_add(1, Ordering::Relaxed);
                                                         cl_event_buffer.emit(
-                                                            DiagnosticEvent::new(
-                                                                cl_event_buffer
-                                                                    .clock()
-                                                                    .monotonic_nanos(),
-                                                                cl_event_buffer
-                                                                    .clock()
-                                                                    .wall_clock_nanos(),
-                                                                &cl_stream_id,
-                                                                DiagnosticStage::Failure,
-                                                                TransportType::Tcp,
-                                                                0,
-                                                            )
-                                                            .with_source(&src_endpoint)
-                                                            .with_reason(format!(
-                                                                "TCP frame read error: {e}"
-                                                            )),
+                                                            attach_stream_metadata(
+                                                                DiagnosticEvent::new(
+                                                                    cl_event_buffer
+                                                                        .clock()
+                                                                        .monotonic_nanos(),
+                                                                    cl_event_buffer
+                                                                        .clock()
+                                                                        .wall_clock_nanos(),
+                                                                    &cl_stream_id,
+                                                                    DiagnosticStage::Failure,
+                                                                    TransportType::Tcp,
+                                                                    0,
+                                                                )
+                                                                .with_source(&src_endpoint)
+                                                                .with_reason(format!(
+                                                                    "TCP frame read error: {e}"
+                                                                )),
+                                                                cl_instance_id.as_str(),
+                                                                cl_logical_interface.as_deref(),
+                                                            ),
                                                         );
                                                         break;
                                                     }
@@ -4688,7 +4757,7 @@ impl StreamRunner {
                                             "[stream {}] TCP accept error: {}",
                                             recv_stream_id, e
                                         );
-                                        recv_event_buffer.emit(
+                                        recv_event_buffer.emit(attach_stream_metadata(
                                             DiagnosticEvent::new(
                                                 recv_event_buffer.clock().monotonic_nanos(),
                                                 recv_event_buffer.clock().wall_clock_nanos(),
@@ -4698,7 +4767,9 @@ impl StreamRunner {
                                                 0,
                                             )
                                             .with_reason(format!("TCP accept error: {e}")),
-                                        );
+                                            recv_instance_id.as_str(),
+                                            recv_logical_interface.as_deref(),
+                                        ));
                                     }
                                 }
                             }
@@ -4749,7 +4820,7 @@ impl StreamRunner {
                                     Ok(a) => a,
                                     Err(e) => {
                                         recv_stats.socket_errors.fetch_add(1, Ordering::Relaxed);
-                                        recv_event_buffer.emit(
+                                        recv_event_buffer.emit(attach_stream_metadata(
                                             DiagnosticEvent::new(
                                                 recv_event_buffer.clock().monotonic_nanos(),
                                                 recv_event_buffer.clock().wall_clock_nanos(),
@@ -4762,7 +4833,9 @@ impl StreamRunner {
                                             .with_reason(format!(
                                                 "Address resolution error for TCP source '{target_source_path}' ('{target_addr_str}'): {e}"
                                             )),
-                                        );
+                                            recv_instance_id.as_str(),
+                                            recv_logical_interface.as_deref(),
+                                        ));
                                         thread::sleep(backoff);
                                         continue;
                                     }
@@ -4983,6 +5056,10 @@ impl StreamRunner {
                                                     let extracted_ccsds_flags = ccsds_info.flags;
 
                                                     let attach_diag = |mut ev: DiagnosticEvent| -> DiagnosticEvent {
+                                                        ev = ev.with_instance_id(recv_instance_id.as_str());
+                                                        if let Some(ref iface) = recv_logical_interface {
+                                                            ev = ev.with_logical_interface(iface.as_str());
+                                                        }
                                                         if let Some(s) = extracted_seq {
                                                             ev = ev.with_sequence_number(s);
                                                         }
@@ -5174,7 +5251,7 @@ impl StreamRunner {
                                                             if recv_event_buffer
                                                                 .should_emit_packet_events()
                                                             {
-                                                                recv_event_buffer.emit(
+                                                                recv_event_buffer.emit(attach_diag(
                                                                     DiagnosticEvent::new(
                                                                         recv_event_buffer.clock().monotonic_nanos(),
                                                                         recv_event_buffer.clock().wall_clock_nanos(),
@@ -5185,7 +5262,7 @@ impl StreamRunner {
                                                                     )
                                                                     .with_source(&src_endpoint)
                                                                     .with_destination(&recv_primary_dest),
-                                                                );
+                                                                ));
                                                             }
                                                             recv_condvar.notify_one();
                                                         }
@@ -5281,7 +5358,7 @@ impl StreamRunner {
                                                     recv_stats
                                                         .drops_oversized
                                                         .fetch_add(1, Ordering::Relaxed);
-                                                    recv_event_buffer.emit(
+                                                    recv_event_buffer.emit(attach_stream_metadata(
                                                         DiagnosticEvent::new(
                                                             recv_event_buffer.clock().monotonic_nanos(),
                                                             recv_event_buffer.clock().wall_clock_nanos(),
@@ -5295,14 +5372,16 @@ impl StreamRunner {
                                                         .with_reason(format!(
                                                             "Dropped oversized frame (> max {max_packet_size})"
                                                         )),
-                                                    );
+                                                        recv_instance_id.as_str(),
+                                                        recv_logical_interface.as_deref(),
+                                                    ));
                                                     break;
                                                 }
                                                 Err(e) => {
                                                     recv_stats
                                                         .socket_errors
                                                         .fetch_add(1, Ordering::Relaxed);
-                                                    recv_event_buffer.emit(
+                                                    recv_event_buffer.emit(attach_stream_metadata(
                                                         DiagnosticEvent::new(
                                                             recv_event_buffer
                                                                 .clock()
@@ -5319,7 +5398,9 @@ impl StreamRunner {
                                                         .with_reason(format!(
                                                             "TCP frame read error: {e}"
                                                         )),
-                                                    );
+                                                        recv_instance_id.as_str(),
+                                                        recv_logical_interface.as_deref(),
+                                                    ));
                                                     break;
                                                 }
                                             }
@@ -5327,7 +5408,7 @@ impl StreamRunner {
                                     }
                                     Err(e) => {
                                         recv_stats.socket_errors.fetch_add(1, Ordering::Relaxed);
-                                        recv_event_buffer.emit(
+                                        recv_event_buffer.emit(attach_stream_metadata(
                                             DiagnosticEvent::new(
                                                 recv_event_buffer.clock().monotonic_nanos(),
                                                 recv_event_buffer.clock().wall_clock_nanos(),
@@ -5340,7 +5421,9 @@ impl StreamRunner {
                                             .with_reason(format!(
                                                 "Connect error to TCP source {target_addr}: {e}"
                                             )),
-                                        );
+                                            recv_instance_id.as_str(),
+                                            recv_logical_interface.as_deref(),
+                                        ));
                                         let sleep_dur = backoff;
                                         backoff = (backoff * 2).min(max_backoff);
                                         let start = Instant::now();
@@ -5366,6 +5449,8 @@ impl StreamRunner {
         // Egress Forwarder Setup (UDP and TCP destinations)
         // -------------------------------------------------------------------
         let fwd_stream_id = stream_id.clone();
+        let fwd_instance_id = instance_id.clone();
+        let fwd_logical_interface = logical_interface.clone();
         let fwd_stats = Arc::clone(&stats);
         let fwd_shutdown = Arc::clone(&shutdown_flag);
         let fwd_queue = Arc::clone(&queue);
@@ -5386,6 +5471,13 @@ impl StreamRunner {
         let fwd_stream_multicast = stream.multicast.clone();
 
         let fwd_handle = thread::spawn(move || {
+            let attach_diag = |mut ev: DiagnosticEvent| -> DiagnosticEvent {
+                ev = ev.with_instance_id(fwd_instance_id.as_str());
+                if let Some(ref iface) = fwd_logical_interface {
+                    ev = ev.with_logical_interface(iface.as_str());
+                }
+                ev
+            };
             let ipv4_socket = bind_udp_socket(SocketAddr::from(([0, 0, 0, 0], 0))).ok();
             let ipv6_socket = bind_udp_socket(SocketAddr::from(([0; 16], 0))).ok();
 
@@ -5430,6 +5522,8 @@ impl StreamRunner {
                             d.address.clone(),
                             path.clone(),
                             fwd_stream_id.clone(),
+                            fwd_instance_id.clone(),
+                            fwd_logical_interface.clone(),
                             fwd_event_buffer.clone(),
                             framing,
                         ))
@@ -5505,7 +5599,7 @@ impl StreamRunner {
                             let dest_addr_str = format_endpoint(&dest.address);
 
                             if fwd_event_buffer.should_emit_packet_events() {
-                                fwd_event_buffer.emit(
+                                fwd_event_buffer.emit(attach_diag(
                                     DiagnosticEvent::new(
                                         fwd_event_buffer.clock().monotonic_nanos(),
                                         fwd_event_buffer.clock().wall_clock_nanos(),
@@ -5516,7 +5610,7 @@ impl StreamRunner {
                                     )
                                     .with_source(&src_addr_str)
                                     .with_destination(&dest_addr_str),
-                                );
+                                ));
                             }
 
                             match dest.transport {
@@ -5637,7 +5731,7 @@ impl StreamRunner {
                                                             }
                                                         }
 
-                                                        fwd_event_buffer.emit(ev);
+                                                        fwd_event_buffer.emit(attach_diag(ev));
                                                     }
                                                     fwd_stats
                                                         .forwarded_packets
@@ -5657,7 +5751,7 @@ impl StreamRunner {
                                                         "[stream {}] UDP destination error sending to {}: {}",
                                                         fwd_stream_id, target_addr, err
                                                     );
-                                                    fwd_event_buffer.emit(
+                                                    fwd_event_buffer.emit(attach_diag(
                                                         DiagnosticEvent::new(
                                                             fwd_event_buffer.clock().monotonic_nanos(),
                                                             fwd_event_buffer.clock().wall_clock_nanos(),
@@ -5671,7 +5765,7 @@ impl StreamRunner {
                                                         .with_reason(format!(
                                                             "UDP destination error sending to {target_addr}: {err}"
                                                         )),
-                                                    );
+                                                    ));
                                                 }
                                             }
                                         }
@@ -5687,7 +5781,7 @@ impl StreamRunner {
                                                 format_endpoint(&dest.address),
                                                 err
                                             );
-                                            fwd_event_buffer.emit(
+                                            fwd_event_buffer.emit(attach_diag(
                                                 DiagnosticEvent::new(
                                                     fwd_event_buffer.clock().monotonic_nanos(),
                                                     fwd_event_buffer.clock().wall_clock_nanos(),
@@ -5704,7 +5798,7 @@ impl StreamRunner {
                                                     format_endpoint(&dest.address),
                                                     err
                                                 )),
-                                            );
+                                            ));
                                         }
                                     }
                                 }
@@ -5768,7 +5862,7 @@ impl StreamRunner {
                                                 }
                                             }
 
-                                            fwd_event_buffer.emit(ev);
+                                            fwd_event_buffer.emit(attach_diag(ev));
                                         }
                                     }
                                 }
@@ -5798,6 +5892,8 @@ impl StreamRunner {
 
         Ok(Self {
             stream_id,
+            instance_id,
+            logical_interface,
             stats,
             event_buffer,
             mode,
@@ -5831,17 +5927,20 @@ impl StreamRunner {
         let state_str = if healthy { "healthy" } else { "unhealthy" };
         let reason_str = reason.into();
         self.is_active.store(healthy, Ordering::SeqCst);
-        self.event_buffer.emit(
-            DiagnosticEvent::new(
-                self.event_buffer.clock().monotonic_nanos(),
-                self.event_buffer.clock().wall_clock_nanos(),
-                &self.stream_id,
-                DiagnosticStage::HealthTransition,
-                self.source_transport,
-                0,
-            )
-            .with_reason(format!("{state_str}: {reason_str}")),
-        );
+        let mut ev = DiagnosticEvent::new(
+            self.event_buffer.clock().monotonic_nanos(),
+            self.event_buffer.clock().wall_clock_nanos(),
+            &self.stream_id,
+            DiagnosticStage::HealthTransition,
+            self.source_transport,
+            0,
+        )
+        .with_instance_id(self.instance_id.as_str())
+        .with_reason(format!("{state_str}: {reason_str}"));
+        if let Some(ref iface) = self.logical_interface {
+            ev = ev.with_logical_interface(iface.as_str());
+        }
+        self.event_buffer.emit(ev);
     }
 
     /// Returns true if this runner's threads are active and not in shutdown.
