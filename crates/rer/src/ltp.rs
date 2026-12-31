@@ -1027,7 +1027,9 @@ fn parse_segment_internal(
     let trailer_extensions_count = ext_byte & 0x0F;
 
     // 4. Header Extensions
-    let mut header_extensions = Vec::with_capacity(header_extensions_count as usize);
+    let mut header_extensions = Vec::with_capacity(
+        (header_extensions_count as usize).min(data.len().saturating_sub(cursor)),
+    );
     for _ in 0..header_extensions_count {
         if cursor >= data.len() {
             return Err(LtpParseError::Truncated {
@@ -1041,16 +1043,21 @@ fn parse_segment_internal(
         let (ext_len, sdnv_len) = decode_sdnv(&data[cursor..])?;
         cursor += sdnv_len;
 
-        let ext_len_usize = ext_len as usize;
-        if cursor + ext_len_usize > data.len() {
+        let ext_len_usize = usize::try_from(ext_len).map_err(|_| {
+            LtpParseError::Malformed("header extension length exceeds platform usize".into())
+        })?;
+        let end = cursor.checked_add(ext_len_usize).ok_or_else(|| {
+            LtpParseError::Malformed("header extension length overflows buffer offset".into())
+        })?;
+        if end > data.len() {
             return Err(LtpParseError::Truncated {
-                expected: cursor + ext_len_usize,
+                expected: end,
                 actual: data.len(),
             });
         }
 
-        let value = data[cursor..cursor + ext_len_usize].to_vec();
-        cursor += ext_len_usize;
+        let value = data[cursor..end].to_vec();
+        cursor = end;
 
         header_extensions.push(ExtensionTlv {
             tag,
@@ -1229,21 +1236,31 @@ fn parse_segment_internal(
     // If data segment, extract payload
     if segment_type.is_data() {
         if let Some(decl_len) = length {
-            let decl_len_usize = decl_len as usize;
-            if require_full_payload && cursor + decl_len_usize > data.len() {
-                return Err(LtpParseError::Truncated {
-                    expected: cursor + decl_len_usize,
-                    actual: data.len(),
-                });
+            let decl_len_usize = usize::try_from(decl_len).map_err(|_| {
+                LtpParseError::Malformed("data segment length exceeds platform usize".into())
+            })?;
+            let end = cursor.checked_add(decl_len_usize);
+            if require_full_payload {
+                let expected = end.ok_or_else(|| {
+                    LtpParseError::Malformed("data segment length overflows buffer offset".into())
+                })?;
+                if expected > data.len() {
+                    return Err(LtpParseError::Truncated {
+                        expected,
+                        actual: data.len(),
+                    });
+                }
             }
-            let available = (data.len() - cursor).min(decl_len_usize);
+            let available = data.len().saturating_sub(cursor).min(decl_len_usize);
             client_data = data[cursor..cursor + available].to_vec();
             cursor += available;
         }
     }
 
     // 6. Trailer Extensions
-    let mut trailer_extensions = Vec::with_capacity(trailer_extensions_count as usize);
+    let mut trailer_extensions = Vec::with_capacity(
+        (trailer_extensions_count as usize).min(data.len().saturating_sub(cursor)),
+    );
     for _ in 0..trailer_extensions_count {
         if cursor >= data.len() {
             if require_full_payload {
@@ -1260,19 +1277,24 @@ fn parse_segment_internal(
         let (ext_len, sdnv_len) = decode_sdnv(&data[cursor..])?;
         cursor += sdnv_len;
 
-        let ext_len_usize = ext_len as usize;
-        if cursor + ext_len_usize > data.len() {
+        let ext_len_usize = usize::try_from(ext_len).map_err(|_| {
+            LtpParseError::Malformed("trailer extension length exceeds platform usize".into())
+        })?;
+        let end = cursor.checked_add(ext_len_usize).ok_or_else(|| {
+            LtpParseError::Malformed("trailer extension length overflows buffer offset".into())
+        })?;
+        if end > data.len() {
             if require_full_payload {
                 return Err(LtpParseError::Truncated {
-                    expected: cursor + ext_len_usize,
+                    expected: end,
                     actual: data.len(),
                 });
             }
             break;
         }
 
-        let value = data[cursor..cursor + ext_len_usize].to_vec();
-        cursor += ext_len_usize;
+        let value = data[cursor..end].to_vec();
+        cursor = end;
 
         trailer_extensions.push(ExtensionTlv {
             tag,
@@ -1561,5 +1583,33 @@ mod tests {
         );
         assert_eq!(parsed.report_serial_number, original.report_serial_number);
         assert_eq!(parsed.client_data, original.client_data);
+    }
+
+    #[test]
+    fn test_u64_max_sdnv_length_overflow() {
+        let max_sdnv = encode_sdnv(u64::MAX);
+
+        // Header extension with length u64::MAX
+        let mut hdr_ext = vec![0x00, 0x01, 0x01, 0x10, 0x01]; // v0 RedData, 1 hdr ext, tag 1
+        hdr_ext.extend_from_slice(&max_sdnv);
+        let err = parse_segment(&hdr_ext).expect_err("header ext u64::MAX must fail");
+        assert!(matches!(err, LtpParseError::Malformed(_)));
+
+        // Data segment with length u64::MAX
+        let mut data_seg = vec![0x00, 0x01, 0x01, 0x00, 0x01, 0x00]; // v0 RedData, 0 ext, cid=1, off=0
+        data_seg.extend_from_slice(&max_sdnv);
+        let err = parse_segment(&data_seg).expect_err("data len u64::MAX must fail");
+        assert!(matches!(err, LtpParseError::Malformed(_)));
+
+        // Trailer extension with length u64::MAX
+        let mut trl_ext = vec![0x00, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x02]; // 1 trl ext, cid=1, off=0, len=0, tag 2
+        trl_ext.extend_from_slice(&max_sdnv);
+        let err = parse_segment(&trl_ext).expect_err("trailer ext u64::MAX must fail");
+        assert!(matches!(err, LtpParseError::Malformed(_)));
+
+        // Header extension count larger than remaining buffer must fail cleanly
+        let short_ext = vec![0x00, 0x01, 0x01, 0xF0]; // declares 15 header extensions, 0 bytes follow
+        let err = parse_segment(&short_ext).expect_err("truncated extensions must fail");
+        assert!(matches!(err, LtpParseError::Truncated { .. }));
     }
 }
