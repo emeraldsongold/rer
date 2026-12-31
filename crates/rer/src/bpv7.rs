@@ -778,18 +778,21 @@ pub fn parse_primary_block(data: &[u8]) -> Result<PrimaryBlock, Bpv7ParseError> 
             )));
         }
 
+        if declared_block_items.is_none() {
+            cursor.read_break()?;
+        }
+
         let block_end_offset = cursor.offset;
         let block_slice = &data[block_start_offset..block_end_offset];
         let valid = verify_primary_block_crc(block_slice, crc_type, crc_bytes);
 
         (Some(crc_bytes.to_vec()), Some(valid))
     } else {
+        if declared_block_items.is_none() {
+            cursor.read_break()?;
+        }
         (None, None)
     };
-
-    if declared_block_items.is_none() {
-        cursor.read_break()?;
-    }
 
     Ok(PrimaryBlock {
         version,
@@ -929,13 +932,21 @@ fn read_eid(cursor: &mut CborCursor<'_>) -> Result<EndpointId, Bpv7ParseError> {
 
 fn verify_primary_block_crc(block_bytes: &[u8], crc_type: CrcType, declared_crc: &[u8]) -> bool {
     let crc_len = crc_type.expected_len();
-    if block_bytes.len() < crc_len {
+    let crc_end = if block_bytes.first() == Some(&0x9F) {
+        if block_bytes.last() != Some(&0xFF) {
+            return false;
+        }
+        block_bytes.len() - 1
+    } else {
+        block_bytes.len()
+    };
+    if crc_end < crc_len {
         return false;
     }
 
     let mut buf = block_bytes.to_vec();
-    let zero_offset = buf.len() - crc_len;
-    buf[zero_offset..].fill(0);
+    let zero_offset = crc_end - crc_len;
+    buf[zero_offset..crc_end].fill(0);
 
     match crc_type {
         CrcType::None => true,
@@ -1195,7 +1206,10 @@ impl<'a> CborCursor<'a> {
                     let cnt_usize = usize::try_from(cnt).map_err(|_| {
                         Bpv7ParseError::MalformedCbor("map count exceeds platform usize".into())
                     })?;
-                    for _ in 0..cnt_usize * 2 {
+                    let item_cnt = cnt_usize.checked_mul(2).ok_or_else(|| {
+                        Bpv7ParseError::MalformedCbor("map entry count overflow".into())
+                    })?;
+                    for _ in 0..item_cnt {
                         self.skip_item(depth + 1)?;
                     }
                 } else {
@@ -1552,6 +1566,109 @@ mod tests {
                 assert_eq!(parsed_corrupt.is_crc_valid(), Some(false));
                 assert!(!parsed_corrupt.check_crc());
             }
+        }
+    }
+
+    #[test]
+    fn test_cbor_map_count_overflow() {
+        // CBOR map with count u64::MAX (major 5, additional info 27 = 0xBB)
+        let max_map = [0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let err = CborCursor::new(&max_map)
+            .skip_item(0)
+            .expect_err("map count u64::MAX must error");
+        assert!(matches!(err, Bpv7ParseError::MalformedCbor(_)));
+        assert_eq!(evaluate_payload(&max_map), BundleParseStatus::MalformedCbor);
+
+        // CBOR map with count (usize::MAX / 2) + 1 so cnt * 2 overflows usize
+        let half_plus_one = (usize::MAX / 2) + 1;
+        let mut buf = vec![0xBB];
+        buf.extend_from_slice(&(half_plus_one as u64).to_be_bytes());
+        let err = CborCursor::new(&buf)
+            .skip_item(0)
+            .expect_err("map count overflowing cnt * 2 must error");
+        assert!(
+            matches!(err, Bpv7ParseError::MalformedCbor(ref msg) if msg.contains("overflow")),
+            "expected overflow error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_cbor_recursion_depth_limit() {
+        // 34 nested definite-length arrays containing a single integer exceeds depth limit of 32
+        let mut deep = vec![0x81; 34];
+        deep.push(0x00);
+        let err = CborCursor::new(&deep)
+            .skip_item(0)
+            .expect_err("nesting depth > 32 must error");
+        assert!(
+            matches!(err, Bpv7ParseError::MalformedCbor(ref msg) if msg.contains("depth")),
+            "expected depth limit error, got {err:?}"
+        );
+        assert!(!is_well_formed_cbor(&deep));
+
+        // 32 nested arrays with a scalar at depth 32 must succeed
+        let mut at_limit = vec![0x81; 32];
+        at_limit.push(0x00);
+        assert!(CborCursor::new(&at_limit).skip_item(0).is_ok());
+    }
+
+    #[test]
+    fn test_indefinite_length_primary_block_crc_verification() {
+        for crc_type in [CrcType::Crc16, CrcType::Crc32] {
+            let crc_len = crc_type.expected_len();
+
+            // Build an indefinite-length primary block: 0x9F ... crc_bstr 0xFF
+            let mut block = Vec::new();
+            block.push(0x9F); // indefinite-length array start
+            encode_cbor_uint(7, &mut block); // version
+            encode_cbor_uint(0, &mut block); // control flags
+            encode_cbor_uint(u64::from(crc_type.code()), &mut block); // crc type
+            encode_cbor_eid(&EndpointId::dtn("//station/command"), &mut block);
+            encode_cbor_eid(&EndpointId::ipn(999, 1), &mut block);
+            encode_cbor_eid(&EndpointId::dtn_none(), &mut block);
+            encode_cbor_array_header(2, &mut block);
+            encode_cbor_uint(123_456, &mut block);
+            encode_cbor_uint(1, &mut block);
+            encode_cbor_uint(86400, &mut block);
+            encode_cbor_byte_string_header(crc_len, &mut block);
+            let crc_val_offset = block.len();
+            block.resize(crc_val_offset + crc_len, 0);
+            block.push(0xFF); // closing break byte
+
+            match crc_type {
+                CrcType::Crc16 => {
+                    let calc = compute_crc16_x25(&block);
+                    block[crc_val_offset..crc_val_offset + 2].copy_from_slice(&calc.to_be_bytes());
+                }
+                CrcType::Crc32 => {
+                    let calc = compute_crc32c(&block);
+                    block[crc_val_offset..crc_val_offset + 4].copy_from_slice(&calc.to_be_bytes());
+                }
+                CrcType::None => unreachable!(),
+            }
+
+            // Standalone indefinite-length primary block
+            let parsed =
+                parse_primary_block(&block).expect("must parse indefinite-length primary block");
+            assert_eq!(parsed.crc_type, crc_type);
+            assert_eq!(parsed.is_crc_valid(), Some(true));
+            assert!(parsed.check_crc());
+
+            // Wrapped inside an indefinite-length bundle array [0x9F, ...block..., 0xFF]
+            let mut bundle = vec![0x9F];
+            bundle.extend_from_slice(&block);
+            bundle.push(0xFF);
+            let parsed_bundle = parse_primary_block(&bundle)
+                .expect("must parse indefinite-length primary block inside bundle");
+            assert_eq!(parsed_bundle.is_crc_valid(), Some(true));
+
+            // Corrupt a CRC byte and confirm verification fails
+            let mut corrupted = block.clone();
+            corrupted[crc_val_offset] ^= 0xFF;
+            let parsed_corrupt =
+                parse_primary_block(&corrupted).expect("must parse block with corrupted CRC");
+            assert_eq!(parsed_corrupt.is_crc_valid(), Some(false));
+            assert!(!parsed_corrupt.check_crc());
         }
     }
 }
