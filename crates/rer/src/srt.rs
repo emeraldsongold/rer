@@ -48,12 +48,12 @@ pub const SRT_HS_CONCLUSION: u32 = 0x0000_0002;
 pub const SRT_HS_INDUCTION: u32 = 0x0000_0003;
 pub const SRT_HS_WAVEAHAND: u32 = 0xFFFF_FFFF;
 
-// SRT Handshake extension types (draft-sharabayko-srt §3.2.1.2)
+// SRT Handshake extension types (draft-sharabayko-srt-01 §3.2.1 Table 5)
 pub const SRT_CMD_HSREQ: u16 = 0x0001;
-pub const SRT_CMD_HSRSP: u16 = 0x0001;
-pub const SRT_CMD_KMREQ: u16 = 0x0002;
-pub const SRT_CMD_KMRSP: u16 = 0x0002;
-pub const SRT_CMD_SID: u16 = 0x0003;
+pub const SRT_CMD_HSRSP: u16 = 0x0002;
+pub const SRT_CMD_KMREQ: u16 = 0x0003;
+pub const SRT_CMD_KMRSP: u16 = 0x0004;
+pub const SRT_CMD_SID: u16 = 0x0005;
 
 /// Packet Position Flag (PP) in SRT Data Packets (draft-sharabayko-srt §3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1136,7 +1136,13 @@ pub fn parse_handshake(data: &[u8]) -> Result<SrtHandshake, SrtParseError> {
     }
 
     // Determine whether data contains a 16-byte control header or starts directly with handshake payload.
-    let payload_bytes = if data.len() >= SRT_HANDSHAKE_MIN_LEN && (data[0] & 0x80) != 0 {
+    let payload_bytes = if (data[0] & 0x80) != 0 {
+        if data.len() < SRT_HANDSHAKE_MIN_LEN {
+            return Err(SrtParseError::Truncated {
+                expected: SRT_HANDSHAKE_MIN_LEN,
+                actual: data.len(),
+            });
+        }
         // Control packet header present: verify it is a Handshake control packet (type 0x0000)
         let ctype = (((data[0] as u16) & 0x7F) << 8) | (data[1] as u16);
         if ctype != SRT_CMD_HANDSHAKE {
@@ -1211,26 +1217,41 @@ pub fn parse_handshake(data: &[u8]) -> Result<SrtHandshake, SrtParseError> {
     // Parse optional handshake extension blocks (e.g. SRT_CMD_SID)
     let mut stream_id = None;
     let mut cursor = SRT_HANDSHAKE_PAYLOAD_LEN;
-    while cursor + 4 <= payload_bytes.len() {
+    while cursor < payload_bytes.len() {
+        if cursor + 4 > payload_bytes.len() {
+            return Err(SrtParseError::Truncated {
+                expected: cursor + 4,
+                actual: payload_bytes.len(),
+            });
+        }
         let ext_type = u16::from_be_bytes([payload_bytes[cursor], payload_bytes[cursor + 1]]);
         let ext_words =
             u16::from_be_bytes([payload_bytes[cursor + 2], payload_bytes[cursor + 3]]) as usize;
         let ext_len_bytes = ext_words * 4;
         cursor += 4;
 
-        if cursor + ext_len_bytes > payload_bytes.len() {
-            break;
+        let Some(ext_end) = cursor.checked_add(ext_len_bytes) else {
+            return Err(SrtParseError::Truncated {
+                expected: usize::MAX,
+                actual: payload_bytes.len(),
+            });
+        };
+        if ext_end > payload_bytes.len() {
+            return Err(SrtParseError::Truncated {
+                expected: ext_end,
+                actual: payload_bytes.len(),
+            });
         }
 
         if ext_type == SRT_CMD_SID {
-            let sid_raw = &payload_bytes[cursor..cursor + ext_len_bytes];
+            let sid_raw = &payload_bytes[cursor..ext_end];
             let sid_str = String::from_utf8_lossy(sid_raw)
                 .trim_end_matches('\0')
                 .to_string();
             stream_id = Some(sid_str);
         }
 
-        cursor += ext_len_bytes;
+        cursor = ext_end;
     }
 
     Ok(SrtHandshake {
@@ -1550,5 +1571,101 @@ mod tests {
             SrtControlType::from_u16(0x1234),
             SrtControlType::Unknown(0x1234)
         );
+    }
+
+    #[test]
+    fn test_handshake_extension_constants_match_draft_sharabayko_srt_01() {
+        assert_eq!(SRT_CMD_HSREQ, 0x0001);
+        assert_eq!(SRT_CMD_HSRSP, 0x0002);
+        assert_eq!(SRT_CMD_KMREQ, 0x0003);
+        assert_eq!(SRT_CMD_KMRSP, 0x0004);
+        assert_eq!(SRT_CMD_SID, 0x0005);
+    }
+
+    #[test]
+    fn test_parse_handshake_rejects_truncated_control_packet_48_to_63_bytes() {
+        for len in 48..SRT_HANDSHAKE_MIN_LEN {
+            let mut pkt = vec![0u8; len];
+            pkt[0] = 0x80; // Control packet bit set, type 0x0000 (Handshake)
+            let err = parse_handshake(&pkt).expect_err("truncated 0x80 control packet must fail");
+            assert_eq!(
+                err,
+                SrtParseError::Truncated {
+                    expected: SRT_HANDSHAKE_MIN_LEN,
+                    actual: len,
+                }
+            );
+        }
+
+        // Non-handshake 0x80 control packet with full >= 64 bytes -> InvalidHandshake
+        let mut wrong_ctrl = vec![0u8; SRT_HANDSHAKE_MIN_LEN];
+        wrong_ctrl[0] = 0x80;
+        wrong_ctrl[1] = SRT_CMD_KEEPALIVE as u8;
+        assert_eq!(
+            parse_handshake(&wrong_ctrl),
+            Err(SrtParseError::InvalidHandshake)
+        );
+    }
+
+    #[test]
+    fn test_parse_handshake_rejects_truncated_extensions() {
+        let base_hs = SrtHandshake {
+            version: SRT_VERSION_5,
+            protocol_version: SRT_VERSION_5,
+            encryption_field: 0,
+            extension_field: 0,
+            initial_sequence_number: 1,
+            initial_packet_sequence_number: 1,
+            mtu: 1500,
+            mtu_size: 1500,
+            max_flow_window_size: 256,
+            flow_window_size: 256,
+            handshake_type: SRT_HS_CONCLUSION,
+            handshake_kind: SrtHandshakeType::Conclusion,
+            srt_socket_id: 42,
+            source_socket_id: 42,
+            syn_cookie: 99,
+            peer_ip: [0; 16],
+            peer_ip_address: [0; 16],
+            stream_id: None,
+        };
+
+        // Valid raw 48-byte handshake payload still parses cleanly
+        let raw_48 = base_hs.to_payload_bytes();
+        assert_eq!(raw_48.len(), SRT_HANDSHAKE_PAYLOAD_LEN);
+        assert!(parse_handshake(&raw_48).is_ok());
+
+        // Truncated extension header (1..=3 trailing bytes after base payload)
+        for extra in 1..4 {
+            let mut pkt = base_hs.to_packet_bytes(0, 0);
+            pkt.extend(std::iter::repeat_n(0u8, extra));
+            assert_eq!(
+                parse_handshake(&pkt),
+                Err(SrtParseError::Truncated {
+                    expected: SRT_HANDSHAKE_PAYLOAD_LEN + 4,
+                    actual: SRT_HANDSHAKE_PAYLOAD_LEN + extra,
+                })
+            );
+        }
+
+        // Extension declares 2 words (8 bytes) but only 4 bytes follow
+        let mut trunc_ext_body = base_hs.to_packet_bytes(0, 0);
+        trunc_ext_body.extend_from_slice(&SRT_CMD_SID.to_be_bytes());
+        trunc_ext_body.extend_from_slice(&2u16.to_be_bytes());
+        trunc_ext_body.extend_from_slice(b"test");
+        assert_eq!(
+            parse_handshake(&trunc_ext_body),
+            Err(SrtParseError::Truncated {
+                expected: SRT_HANDSHAKE_PAYLOAD_LEN + 4 + 8,
+                actual: SRT_HANDSHAKE_PAYLOAD_LEN + 4 + 4,
+            })
+        );
+
+        // Valid SRT_CMD_SID extension (0x0005) parses stream_id
+        let mut valid_ext = base_hs.clone();
+        valid_ext.stream_id = Some("live".to_string());
+        let valid_pkt = valid_ext.to_packet_bytes(0, 0);
+        let parsed = parse_handshake(&valid_pkt).expect("valid SID extension");
+        assert_eq!(parsed.stream_id(), Some("live"));
     }
 }

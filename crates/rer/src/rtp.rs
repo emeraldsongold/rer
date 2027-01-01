@@ -1390,4 +1390,70 @@ mod tests {
         assert_eq!(tracker2.rollover_count(), 1);
         assert_eq!(tracker2.gap_count(), 3);
     }
+
+    #[test]
+    fn test_malformed_extension_and_padding_headers() {
+        // Extension flag set, but fewer than 4 bytes remain after fixed header
+        let base_ext = [
+            0x90, 96, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x12, 0x34, 0x56, 0x78,
+        ];
+        for extra in 0..4 {
+            let mut pkt = base_ext.to_vec();
+            pkt.extend(std::iter::repeat_n(0u8, extra));
+            assert_eq!(
+                parse_rtp_header(&pkt),
+                Err(RtpParseError::TruncatedExtensionHeader)
+            );
+            assert_eq!(
+                evaluate_payload(&pkt),
+                RtpParseStatus::TruncatedExtensionHeader
+            );
+        }
+
+        // Extension declares 2 words (8 bytes) but only 4 bytes are present
+        let mut trunc_ext_data = base_ext.to_vec();
+        trunc_ext_data.extend_from_slice(&0xBEDEu16.to_be_bytes());
+        trunc_ext_data.extend_from_slice(&2u16.to_be_bytes());
+        trunc_ext_data.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(
+            parse_rtp_header(&trunc_ext_data),
+            Err(RtpParseError::TruncatedExtensionData)
+        );
+        assert_eq!(
+            evaluate_payload(&trunc_ext_data),
+            RtpParseStatus::TruncatedExtensionData
+        );
+
+        // Padding flag set with empty payload
+        let pad_empty = [
+            0xA0, 96, 0x00, 0x02, 0x00, 0x00, 0x00, 0x20, 0x12, 0x34, 0x56, 0x78,
+        ];
+        assert_eq!(
+            parse_rtp_packet(&pad_empty),
+            Err(RtpParseError::TruncatedPadding)
+        );
+
+        // Padding flag set with pad_len == 0
+        let mut pad_zero = pad_empty.to_vec();
+        pad_zero.extend_from_slice(&[0x01, 0x02, 0x00]);
+        assert_eq!(
+            parse_rtp_packet(&pad_zero),
+            Err(RtpParseError::TruncatedPadding)
+        );
+
+        // Padding flag set with pad_len exceeding payload bytes
+        let mut pad_overflow = pad_empty.to_vec();
+        pad_overflow.extend_from_slice(&[0x01, 0x02, 0x05]);
+        assert_eq!(
+            parse_rtp_packet(&pad_overflow),
+            Err(RtpParseError::TruncatedPadding)
+        );
+
+        // Valid padding strips trailing padding bytes cleanly
+        let mut pad_ok = pad_empty.to_vec();
+        pad_ok.extend_from_slice(&[0xDE, 0xAD, 0x00, 0x02]);
+        let parsed = parse_rtp_packet(&pad_ok).expect("valid padded RTP packet");
+        assert_eq!(parsed.payload(), &[0xDE, 0xAD]);
+        assert_eq!(parsed.padding(), &[0x00, 0x02]);
+    }
 }
