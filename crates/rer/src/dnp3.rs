@@ -48,6 +48,9 @@ pub const DNP3_MAX_FRAME_LEN: usize = 292;
 /// Maximum user data payload per CRC-protected block (16 octets).
 pub const DNP3_BLOCK_SIZE: usize = 16;
 
+/// Maximum user data octets allowed in a single DNP3 FT3 LPDU (255 - 5 = 250 octets).
+pub const DNP3_MAX_USER_DATA_LEN: usize = 250;
+
 /// 16-bit CRC generator polynomial for DNP3 (0xA653, bit-reflected from 0x3D65).
 pub const DNP3_CRC_POLY: u16 = 0xA653;
 
@@ -764,20 +767,33 @@ pub fn parse_header(raw: &[u8]) -> Result<Dnp3LinkHeader, Dnp3ParseError> {
 /// Parses an FT3 user data block containing a transport control octet.
 ///
 /// Extracts FIR (first segment flag), FIN (final segment flag), and 6-bit transport sequence number.
+///
+/// # Errors
+/// - Returns [`Dnp3ParseError::EmptyUserData`] if `block` is empty.
+/// - Returns [`Dnp3ParseError::LengthExceedsMaximum`] if `block.len()` exceeds 18 octets
+///   (16 user data octets + 2 CRC octets).
+/// - Returns [`Dnp3ParseError::BlockCrcFailure`] if `block` includes a 2-octet CRC (`3..=18` octets)
+///   that does not match the calculated CRC.
 pub fn parse_user_data_block(block: &[u8]) -> Result<Dnp3UserDataBlock, Dnp3ParseError> {
     if block.is_empty() {
         return Err(Dnp3ParseError::EmptyUserData);
     }
+    if block.len() > DNP3_BLOCK_SIZE + 2 {
+        return Err(Dnp3ParseError::LengthExceedsMaximum(block.len()));
+    }
     let transport = Dnp3TransportHeader::from_octet(block[0]);
-    let (data, crc, crc_valid) = if block.len() > 2 && block.len() <= 18 {
+    let (data, crc, crc_valid) = if block.len() > 2 {
         let data_part = &block[..block.len() - 2];
         let expected_crc = u16::from_le_bytes([block[block.len() - 2], block[block.len() - 1]]);
         let calculated = calculate_crc(data_part);
-        (
-            data_part.to_vec(),
-            Some(expected_crc),
-            expected_crc == calculated,
-        )
+        if expected_crc != calculated {
+            return Err(Dnp3ParseError::BlockCrcFailure {
+                block_index: 0,
+                expected: expected_crc,
+                calculated,
+            });
+        }
+        (data_part.to_vec(), Some(expected_crc), true)
     } else {
         (block.to_vec(), None, true)
     };
@@ -975,16 +991,25 @@ pub fn encode_ft3_header(length: u8, control: u8, destination: u16, source: u16)
     hdr
 }
 
-/// Encodes a complete DNP3 LPDU frame from link header fields and user data.
+/// Fallibly encodes a complete DNP3 LPDU frame from link header fields and user data.
 ///
 /// Automatically segments `user_data` into <=16-octet blocks, computes and appends
 /// 16-bit CRCs for each block, and sets the Length field in the header.
-#[must_use]
-pub fn encode_dnp3_frame(control: u8, destination: u16, source: u16, user_data: &[u8]) -> Vec<u8> {
-    assert!(
-        user_data.len() <= 250,
-        "DNP3 user data cannot exceed 250 octets"
-    );
+///
+/// # Errors
+/// Returns [`Dnp3ParseError::LengthExceedsMaximum`] if `user_data.len() > 250`
+/// ([`DNP3_MAX_USER_DATA_LEN`]).
+pub fn try_encode_dnp3_frame(
+    control: u8,
+    destination: u16,
+    source: u16,
+    user_data: &[u8],
+) -> Result<Vec<u8>, Dnp3ParseError> {
+    if user_data.len() > DNP3_MAX_USER_DATA_LEN {
+        return Err(Dnp3ParseError::LengthExceedsMaximum(
+            DNP3_MIN_LENGTH as usize + user_data.len(),
+        ));
+    }
     let length = (DNP3_MIN_LENGTH as usize + user_data.len()) as u8;
     let hdr = encode_ft3_header(length, control, destination, source);
     let num_blocks = if user_data.is_empty() {
@@ -1001,7 +1026,20 @@ pub fn encode_dnp3_frame(control: u8, destination: u16, source: u16, user_data: 
         frame.extend_from_slice(&block_crc.to_le_bytes());
     }
 
-    frame
+    Ok(frame)
+}
+
+/// Encodes a complete DNP3 LPDU frame from link header fields and user data.
+///
+/// Automatically segments `user_data` into <=16-octet blocks, computes and appends
+/// 16-bit CRCs for each block, and sets the Length field in the header.
+///
+/// # Panics
+/// Panics if `user_data.len() > 250`. Prefer [`try_encode_dnp3_frame`] for fallible encoding.
+#[must_use]
+pub fn encode_dnp3_frame(control: u8, destination: u16, source: u16, user_data: &[u8]) -> Vec<u8> {
+    try_encode_dnp3_frame(control, destination, source, user_data)
+        .expect("DNP3 user data cannot exceed 250 octets")
 }
 
 #[cfg(test)]
@@ -1090,12 +1128,18 @@ mod tests {
         // Acceptance criterion 4:
         // In crates/rer/src/dnp3.rs, parsing an FT3 user data block containing transport control
         // octet 0xC0 extracts first segment flag FIR, final segment flag FIN, and transport sequence number 0.
-        let user_data_block = [0xC0, 0x01, 0x02];
+        let payload = [0xC0, 0x01, 0x02];
+        let crc = calculate_crc(&payload);
+        let mut user_data_block = payload.to_vec();
+        user_data_block.extend_from_slice(&crc.to_le_bytes());
         let parsed = parse_user_data_block(&user_data_block).expect("parse user data block");
         assert!(parsed.fir);
         assert!(parsed.fin);
         assert_eq!(parsed.sequence, 0);
         assert_eq!(parsed.sequence_number, 0);
+        assert_eq!(parsed.data, payload);
+        assert_eq!(parsed.crc, Some(crc));
+        assert!(parsed.crc_valid);
 
         // Also test directly via parse_transport_control
         let transport = parse_transport_control(0xC0);
@@ -1110,5 +1154,93 @@ mod tests {
         assert!(th.fin);
         assert_eq!(th.sequence, 0);
         assert_eq!(th.sequence_number, 0);
+    }
+
+    #[test]
+    fn test_try_encode_dnp3_frame_length_bounds() {
+        let max_user_data = vec![0xAA; DNP3_MAX_USER_DATA_LEN];
+        let encoded = try_encode_dnp3_frame(0xC0, 1, 2, &max_user_data)
+            .expect("250-byte user data must encode");
+        assert_eq!(encoded.len(), DNP3_MAX_FRAME_LEN);
+        let parsed = parse_dnp3_frame(&encoded, true).expect("max frame must parse");
+        assert_eq!(parsed.user_data, max_user_data);
+
+        let oversized = vec![0xAA; DNP3_MAX_USER_DATA_LEN + 1];
+        let err = try_encode_dnp3_frame(0xC0, 1, 2, &oversized)
+            .expect_err("251-byte user data must fail without panicking");
+        assert_eq!(err, Dnp3ParseError::LengthExceedsMaximum(256));
+    }
+
+    #[test]
+    fn test_parse_user_data_block_edge_cases() {
+        assert_eq!(
+            parse_user_data_block(&[]).unwrap_err(),
+            Dnp3ParseError::EmptyUserData
+        );
+
+        let oversized = [0xC0; DNP3_BLOCK_SIZE + 3];
+        assert_eq!(
+            parse_user_data_block(&oversized).unwrap_err(),
+            Dnp3ParseError::LengthExceedsMaximum(oversized.len())
+        );
+
+        // Corrupt CRC in a 3..=18 byte block must return BlockCrcFailure
+        let bad_block = [0xC0, 0x01, 0x02];
+        let err = parse_user_data_block(&bad_block).unwrap_err();
+        assert!(matches!(
+            err,
+            Dnp3ParseError::BlockCrcFailure { block_index: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn test_dnp3_truncated_and_invalid_headers() {
+        for len in 0..DNP3_HEADER_LEN {
+            let buf = vec![0x05; len];
+            assert_eq!(
+                parse_ft3_header(&buf).unwrap_err(),
+                Dnp3ParseError::TruncatedHeader
+            );
+            assert_eq!(
+                parse_dnp3_frame(&buf, true).unwrap_err(),
+                Dnp3ParseError::TruncatedHeader
+            );
+        }
+
+        // Invalid sync octets
+        let bad_sync = [0x00, 0x64, 0x05, 0xC0, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00];
+        assert_eq!(
+            parse_ft3_header(&bad_sync).unwrap_err(),
+            Dnp3ParseError::InvalidSync([0x00, 0x64])
+        );
+
+        // Length below minimum (5)
+        let short_len = encode_ft3_header(4, 0xC0, 1, 2);
+        assert_eq!(
+            parse_ft3_header(&short_len).unwrap_err(),
+            Dnp3ParseError::LengthOutOfRange(4)
+        );
+        assert_eq!(
+            parse_dnp3_frame(&short_len, true).unwrap_err(),
+            Dnp3ParseError::LengthOutOfRange(4)
+        );
+
+        // Truncated payload (header declares user data that is missing)
+        let hdr_with_payload = encode_ft3_header(10, 0xC0, 1, 2);
+        assert_eq!(
+            parse_dnp3_frame(&hdr_with_payload, true).unwrap_err(),
+            Dnp3ParseError::TruncatedPayload
+        );
+    }
+
+    #[test]
+    fn test_read_dnp3_frame_rejects_bad_header_crc() {
+        let mut bad_hdr = encode_ft3_header(5, 0xC0, 1, 2);
+        bad_hdr[8] ^= 0xFF;
+        let mut cursor = std::io::Cursor::new(bad_hdr);
+        let shutdown = std::sync::atomic::AtomicBool::new(false);
+        let err = read_dnp3_frame(&mut cursor, 1024, &shutdown).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("CRC verification failure"));
     }
 }

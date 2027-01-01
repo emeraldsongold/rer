@@ -232,6 +232,8 @@ pub enum MqttParseError {
     ForbiddenPacketType0,
     /// Variable byte integer exceeds 4 octets.
     VariableByteIntegerOverflow,
+    /// Variable byte integer is not encoded using the minimum number of octets.
+    NonMinimalVariableByteInteger,
     /// Header flag bits are invalid or non-zero for the packet type.
     InvalidFlags,
 }
@@ -246,6 +248,7 @@ impl MqttParseError {
     pub const VARIABLE_BYTE_INTEGER_OVERFLOW: Self = Self::VariableByteIntegerOverflow;
     pub const LENGTH_OVERFLOW: Self = Self::VariableByteIntegerOverflow;
     pub const VARINT_OVERFLOW: Self = Self::VariableByteIntegerOverflow;
+    pub const NON_MINIMAL_VARINT: Self = Self::NonMinimalVariableByteInteger;
     pub const INVALID_FLAGS: Self = Self::InvalidFlags;
     pub const NON_ZERO_FLAGS: Self = Self::InvalidFlags;
 
@@ -271,6 +274,12 @@ impl MqttParseError {
     #[must_use]
     pub const fn is_varint_overflow(&self) -> bool {
         matches!(self, Self::VariableByteIntegerOverflow)
+    }
+
+    /// Returns true if this error indicates a non-minimal variable byte integer encoding.
+    #[must_use]
+    pub const fn is_non_minimal_varint(&self) -> bool {
+        matches!(self, Self::NonMinimalVariableByteInteger)
     }
 
     /// Returns true if this error indicates forbidden packet type 0.
@@ -316,6 +325,12 @@ impl fmt::Display for MqttParseError {
             Self::VariableByteIntegerOverflow => {
                 write!(f, "variable byte integer length overflow beyond 4 octets")
             }
+            Self::NonMinimalVariableByteInteger => {
+                write!(
+                    f,
+                    "non-minimal variable byte integer encoding: leading/trailing redundant continuation byte"
+                )
+            }
             Self::InvalidFlags => {
                 write!(
                     f,
@@ -339,6 +354,8 @@ pub enum MqttParseStatus {
     ForbiddenPacketType,
     /// Variable byte integer exceeded 4 octets.
     VariableByteIntegerOverflow,
+    /// Variable byte integer was not minimally encoded.
+    NonMinimalVariableByteInteger,
     /// Flags are invalid for packet type.
     InvalidFlags,
 }
@@ -368,6 +385,12 @@ impl MqttParseStatus {
         matches!(self, Self::VariableByteIntegerOverflow)
     }
 
+    /// Returns true if the status is [`Self::NonMinimalVariableByteInteger`].
+    #[must_use]
+    pub const fn is_non_minimal_varint(&self) -> bool {
+        matches!(self, Self::NonMinimalVariableByteInteger)
+    }
+
     /// Returns true if the status is [`Self::InvalidFlags`].
     #[must_use]
     pub const fn is_invalid_flags(&self) -> bool {
@@ -381,6 +404,7 @@ impl From<MqttParseError> for MqttParseStatus {
             MqttParseError::TruncatedPacket => Self::Truncated,
             MqttParseError::ForbiddenPacketType0 => Self::ForbiddenPacketType,
             MqttParseError::VariableByteIntegerOverflow => Self::VariableByteIntegerOverflow,
+            MqttParseError::NonMinimalVariableByteInteger => Self::NonMinimalVariableByteInteger,
             MqttParseError::InvalidFlags => Self::InvalidFlags,
         }
     }
@@ -486,6 +510,7 @@ impl MqttFixedHeader {
 /// # Errors
 /// - Returns [`MqttParseError::TruncatedPacket`] if `buf` ends before the continuation bit (MSB) clears.
 /// - Returns [`MqttParseError::VariableByteIntegerOverflow`] if the integer exceeds 4 octets.
+/// - Returns [`MqttParseError::NonMinimalVariableByteInteger`] if the encoding uses more bytes than necessary.
 pub fn decode_variable_byte_integer(buf: &[u8]) -> Result<(usize, usize), MqttParseError> {
     if buf.is_empty() {
         return Err(MqttParseError::TruncatedPacket);
@@ -504,6 +529,9 @@ pub fn decode_variable_byte_integer(buf: &[u8]) -> Result<(usize, usize), MqttPa
         value += ((b & 0x7F) as usize) * multiplier;
 
         if (b & 0x80) == 0 {
+            if bytes_read > 1 && b == 0 {
+                return Err(MqttParseError::NonMinimalVariableByteInteger);
+            }
             return Ok((value, bytes_read));
         }
 
@@ -594,9 +622,11 @@ pub fn validate_flags(packet_type: u8, flags: u8) -> Result<(), MqttParseError> 
             }
         }
         3 => {
-            // PUBLISH: QoS bits (bits 2..=1) must not be 3 (0b11)
+            // PUBLISH: QoS bits (bits 2..=1) must not be 3 (0b11), and
+            // DUP flag (bit 3) must be 0 when QoS is 0 (MQTT-3.3.1-2).
+            let dup = (flags & 0x08) != 0;
             let qos = (flags >> 1) & 0x03;
-            if qos == 3 {
+            if qos == 3 || (qos == 0 && dup) {
                 return Err(MqttParseError::InvalidFlags);
             }
         }
@@ -954,5 +984,75 @@ mod tests {
         let (bad_status, bad_hdr) = evaluate_header(&bad);
         assert_eq!(bad_status, MqttParseStatus::ForbiddenPacketType);
         assert!(bad_hdr.is_none());
+    }
+
+    #[test]
+    fn test_non_minimal_varint_rejected() {
+        let non_minimal_cases: &[&[u8]] = &[
+            &[0x80, 0x00],
+            &[0x81, 0x00],
+            &[0x80, 0x80, 0x00],
+            &[0x80, 0x80, 0x80, 0x00],
+        ];
+        for &wire in non_minimal_cases {
+            let err = decode_variable_byte_integer(wire).unwrap_err();
+            assert_eq!(err, MqttParseError::NonMinimalVariableByteInteger);
+            assert!(err.is_non_minimal_varint());
+
+            let mut pkt = vec![0x30]; // PUBLISH QoS 0
+            pkt.extend_from_slice(wire);
+            let (status, hdr) = evaluate_mqtt_header(&pkt);
+            assert_eq!(status, MqttParseStatus::NonMinimalVariableByteInteger);
+            assert!(status.is_non_minimal_varint());
+            assert!(hdr.is_none());
+        }
+    }
+
+    #[test]
+    fn test_publish_dup_with_qos0_rejected() {
+        // MQTT-3.3.1-2: DUP=1 with QoS=0 is invalid regardless of RETAIN bit.
+        let dup_qos0_retain0 = (MQTT_TYPE_PUBLISH << 4) | 0b1000;
+        let dup_qos0_retain1 = (MQTT_TYPE_PUBLISH << 4) | 0b1001;
+        assert_eq!(
+            parse_mqtt_fixed_header(&[dup_qos0_retain0, 0x00]).unwrap_err(),
+            MqttParseError::InvalidFlags
+        );
+        assert_eq!(
+            parse_mqtt_fixed_header(&[dup_qos0_retain1, 0x00]).unwrap_err(),
+            MqttParseError::InvalidFlags
+        );
+        assert_eq!(
+            validate_flags(MQTT_TYPE_PUBLISH, 0b1000).unwrap_err(),
+            MqttParseError::InvalidFlags
+        );
+
+        // DUP=1 with QoS=1 or QoS=2 remains valid.
+        let dup_qos1 = (MQTT_TYPE_PUBLISH << 4) | 0b1010;
+        let dup_qos2 = (MQTT_TYPE_PUBLISH << 4) | 0b1100;
+        assert!(parse_mqtt_fixed_header(&[dup_qos1, 0x00]).is_ok());
+        assert!(parse_mqtt_fixed_header(&[dup_qos2, 0x00]).is_ok());
+    }
+
+    #[test]
+    fn test_mqtt_invalid_fixed_header_flags_and_truncation() {
+        // 1-byte truncated header
+        assert_eq!(
+            parse_mqtt_fixed_header(&[0xC0]).unwrap_err(),
+            MqttParseError::TruncatedPacket
+        );
+        // PUBREL, SUBSCRIBE, UNSUBSCRIBE must have flags == 0b0010
+        for &pt in &[MQTT_TYPE_PUBREL, MQTT_TYPE_SUBSCRIBE, MQTT_TYPE_UNSUBSCRIBE] {
+            for bad_flags in [0b0000, 0b0001, 0b0011, 0b1111] {
+                assert_eq!(
+                    validate_flags(pt, bad_flags).unwrap_err(),
+                    MqttParseError::InvalidFlags
+                );
+            }
+        }
+        // Oversized varint (> 4 bytes)
+        assert_eq!(
+            parse_mqtt_fixed_header(&[0x30, 0x80, 0x80, 0x80, 0x80, 0x01]).unwrap_err(),
+            MqttParseError::VariableByteIntegerOverflow
+        );
     }
 }

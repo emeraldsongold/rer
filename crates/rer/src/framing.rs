@@ -692,6 +692,14 @@ pub fn read_dnp3_frame<R: Read>(
         ));
     }
 
+    let mut header_bytes = [0u8; 10];
+    header_bytes[0] = 0x05;
+    header_bytes[1] = 0x64;
+    header_bytes[2..10].copy_from_slice(&header_rest);
+    if let Err(err) = crate::dnp3::parse_ft3_header(&header_bytes) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string()));
+    }
+
     let user_data_len = length - 5;
     let num_blocks = if user_data_len == 0 {
         0
@@ -1940,11 +1948,7 @@ mod tests {
         // Acceptance criterion 6:
         // In crates/rer/src/framing.rs, reading a DNP3 frame declaring a length exceeding
         // max_frame_size returns an invalid data error without allocating the declared frame size.
-        let mut stream_data = Vec::new();
-        stream_data.push(0x05); // sync 0
-        stream_data.push(0x64); // sync 1
-        stream_data.push(100); // length 100: requires wire length > 100, max_frame_size is 50
-        stream_data.extend_from_slice(&[0xC0, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00]);
+        let stream_data = crate::dnp3::encode_ft3_header(100, 0xC0, 1, 2).to_vec();
 
         let mut cursor = Cursor::new(stream_data);
         let shutdown = AtomicBool::new(false);
@@ -1954,11 +1958,7 @@ mod tests {
         assert!(err.to_string().contains("exceeds maximum allowed 50"));
 
         // Also test through read_frame_with_mode
-        let mut stream_data2 = Vec::new();
-        stream_data2.push(0x05);
-        stream_data2.push(0x64);
-        stream_data2.push(255); // max length 255: requires 292 wire octets
-        stream_data2.extend_from_slice(&[0xC0, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00]);
+        let stream_data2 = crate::dnp3::encode_ft3_header(255, 0xC0, 1, 2).to_vec();
 
         let mut cursor2 = Cursor::new(stream_data2);
         let err2 =

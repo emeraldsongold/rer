@@ -35,6 +35,9 @@ pub const MODBUS_MIN_FRAME_LEN: usize = 8;
 /// Maximum total Modbus TCP ADU length (7 octets MBAP header + 253 octets PDU = 260 octets).
 pub const MODBUS_MAX_FRAME_LEN: usize = 260;
 
+/// Maximum Modbus PDU payload data length following the 1-octet function code (253 - 1 = 252 octets).
+pub const MODBUS_MAX_PDU_DATA_LEN: usize = 252;
+
 // Standard public Modbus function codes
 pub const MODBUS_FC_READ_COILS: u8 = 0x01;
 pub const MODBUS_FC_READ_DISCRETE_INPUTS: u8 = 0x02;
@@ -586,38 +589,12 @@ pub fn parse_modbus_header(raw: &[u8]) -> Result<MbapHeader, ModbusParseError> {
 }
 
 /// Parses a complete Modbus TCP ADU frame from `raw`.
+///
+/// Strictly requires at least [`MBAP_HEADER_LEN`] (7) octets and returns
+/// [`ModbusParseError::TruncatedHeader`] for shorter buffers regardless of bit patterns.
+/// For standalone bare PDUs without an MBAP header, use [`parse_modbus_pdu`].
 pub fn parse_modbus_frame(raw: &[u8]) -> Result<ModbusFrame, ModbusParseError> {
     if raw.len() < MBAP_HEADER_LEN {
-        // If raw starts with an exception function code (>= 0x80) and exception code,
-        // allow parsing bare PDU exception frames (e.g. from RTU or raw PDU testing)
-        if raw.len() >= 2 && (raw[0] & 0x80) != 0 {
-            let fc = raw[0];
-            let ec = raw[1];
-            let exc = ModbusExceptionCode::from_u8(ec);
-            let header = MbapHeader {
-                transaction_id: 0,
-                protocol_id: 0,
-                length: 2,
-                unit_id: 0,
-                function_code: fc,
-                is_exception: true,
-                exception_code: Some(ec),
-                exception: exc,
-            };
-            return Ok(ModbusFrame {
-                header,
-                transaction_id: 0,
-                protocol_id: 0,
-                length: 2,
-                unit_id: 0,
-                function_code: fc,
-                is_exception: true,
-                exception_code: Some(ec),
-                exception: exc,
-                data: raw[1..].to_vec(),
-                raw: raw.to_vec(),
-            });
-        }
         return Err(ModbusParseError::TruncatedHeader);
     }
 
@@ -699,7 +676,36 @@ pub fn parse_pdu(raw: &[u8]) -> Result<ModbusPdu, ModbusParseError> {
     parse_modbus_pdu(raw)
 }
 
+/// Attempts to encode a Modbus TCP frame into bytes, validating that `pdu_data.len() <= 252`.
+///
+/// # Errors
+/// Returns [`ModbusParseError::LengthExceedsMaximum`] if `pdu_data.len()` exceeds
+/// [`MODBUS_MAX_PDU_DATA_LEN`] (252 octets, making the total ADU exceed 260 octets).
+pub fn try_encode_modbus_frame(
+    transaction_id: u16,
+    unit_id: u8,
+    function_code: u8,
+    pdu_data: &[u8],
+) -> Result<Vec<u8>, ModbusParseError> {
+    if pdu_data.len() > MODBUS_MAX_PDU_DATA_LEN {
+        return Err(ModbusParseError::LengthExceedsMaximum(MODBUS_MAX_FRAME_LEN));
+    }
+    let length = (1 + 1 + pdu_data.len()) as u16; // unit_id + function_code + pdu_data
+    let mut frame = Vec::with_capacity(MBAP_HEADER_LEN + 1 + pdu_data.len());
+    frame.extend_from_slice(&transaction_id.to_be_bytes());
+    frame.extend_from_slice(&MODBUS_PROTOCOL_ID.to_be_bytes());
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.push(unit_id);
+    frame.push(function_code);
+    frame.extend_from_slice(pdu_data);
+    Ok(frame)
+}
+
 /// Encodes a Modbus TCP frame into bytes.
+///
+/// # Panics
+/// Panics if `pdu_data.len() > 252` ([`MODBUS_MAX_PDU_DATA_LEN`]).
+/// Use [`try_encode_modbus_frame`] for fallible encoding.
 #[must_use]
 pub fn encode_modbus_frame(
     transaction_id: u16,
@@ -707,15 +713,8 @@ pub fn encode_modbus_frame(
     function_code: u8,
     pdu_data: &[u8],
 ) -> Vec<u8> {
-    let length = (1 + 1 + pdu_data.len()) as u16; // unit_id + function_code + pdu_data
-    let mut frame = Vec::with_capacity(7 + 1 + pdu_data.len());
-    frame.extend_from_slice(&transaction_id.to_be_bytes());
-    frame.extend_from_slice(&MODBUS_PROTOCOL_ID.to_be_bytes());
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.push(unit_id);
-    frame.push(function_code);
-    frame.extend_from_slice(pdu_data);
-    frame
+    try_encode_modbus_frame(transaction_id, unit_id, function_code, pdu_data)
+        .expect("Modbus PDU data length must not exceed 252 octets")
 }
 
 /// Encodes a Modbus TCP exception response into bytes.
@@ -878,5 +877,70 @@ mod tests {
         assert_eq!(pdu.exception_code, Some(0x02));
         assert_eq!(pdu.exception, Some(ModbusExceptionCode::IllegalDataAddress));
         assert!(pdu.is_illegal_data_address());
+    }
+
+    #[test]
+    fn test_parse_modbus_frame_strictly_requires_mbap_header_len() {
+        // Buffers of 0..=6 bytes must always fail with TruncatedHeader,
+        // even when byte 0 has the high bit (0x80) set like a bare exception PDU.
+        for len in 0..MBAP_HEADER_LEN {
+            let low = vec![0x03; len];
+            assert_eq!(
+                parse_modbus_frame(&low).unwrap_err(),
+                ModbusParseError::TruncatedHeader,
+                "len={len} low-bit buffer must return TruncatedHeader"
+            );
+
+            let mut high = vec![0x02; len];
+            if len > 0 {
+                high[0] = 0x83;
+            }
+            assert_eq!(
+                parse_modbus_frame(&high).unwrap_err(),
+                ModbusParseError::TruncatedHeader,
+                "len={len} high-bit buffer must return TruncatedHeader"
+            );
+        }
+
+        // Bare PDU parsing remains available on the explicit parse_modbus_pdu API.
+        let pdu = parse_modbus_pdu(&[0x83, 0x02]).expect("explicit parse_modbus_pdu");
+        assert!(pdu.is_exception());
+        assert_eq!(pdu.exception, Some(ModbusExceptionCode::IllegalDataAddress));
+        assert_eq!(
+            parse_modbus_pdu(&[]).unwrap_err(),
+            ModbusParseError::TruncatedHeader
+        );
+    }
+
+    #[test]
+    fn test_modbus_truncated_payload_and_encode_bounds() {
+        // 7-byte header without function code must return TruncatedPayload
+        let hdr_only = [0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x01];
+        assert_eq!(
+            parse_modbus_frame(&hdr_only).unwrap_err(),
+            ModbusParseError::TruncatedPayload
+        );
+
+        // Max valid PDU data (252 bytes) succeeds and round-trips
+        let max_pdu_data = vec![0x42; MODBUS_MAX_PDU_DATA_LEN];
+        let encoded = encode_modbus_frame(7, 1, 0x10, &max_pdu_data);
+        assert_eq!(encoded.len(), MODBUS_MAX_FRAME_LEN);
+        let parsed = parse_modbus_frame(&encoded).expect("max frame must parse");
+        assert_eq!(parsed.length, MODBUS_MAX_LENGTH);
+        assert_eq!(parsed.data, max_pdu_data);
+
+        // Oversized PDU data (253 bytes) fails fallible encoding
+        let oversized = vec![0x42; MODBUS_MAX_PDU_DATA_LEN + 1];
+        assert_eq!(
+            try_encode_modbus_frame(7, 1, 0x10, &oversized).unwrap_err(),
+            ModbusParseError::LengthExceedsMaximum(MODBUS_MAX_FRAME_LEN)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Modbus PDU data length must not exceed 252 octets")]
+    fn test_encode_modbus_frame_panics_on_oversized_pdu() {
+        let oversized = vec![0u8; MODBUS_MAX_PDU_DATA_LEN + 1];
+        let _ = encode_modbus_frame(1, 1, 0x03, &oversized);
     }
 }
