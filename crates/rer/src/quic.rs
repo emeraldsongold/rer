@@ -27,6 +27,9 @@ pub const QUIC_VERSION_NEGOTIATION: u32 = 0x0000_0000;
 /// Maximum Connection ID length in bytes for QUIC Version 1 (RFC 9000 §17.2).
 pub const QUIC_MAX_CID_LEN: usize = 20;
 
+/// Maximum number of supported versions parsed from a Version Negotiation packet.
+pub const QUIC_MAX_VERSION_NEGOTIATION_VERSIONS: usize = 64;
+
 /// Minimum Long Header length in bytes (1 flags + 4 version + 1 DCIL + 1 SCIL).
 pub const QUIC_MIN_LONG_HEADER_LEN: usize = 7;
 
@@ -398,6 +401,7 @@ fn parse_long_header(input: &[u8], first_byte: u8) -> Result<QuicMetadata, QuicP
         }
         let supported_versions = trailing
             .chunks_exact(4)
+            .take(QUIC_MAX_VERSION_NEGOTIATION_VERSIONS)
             .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
 
@@ -424,7 +428,13 @@ fn parse_long_header(input: &[u8], first_byte: u8) -> Result<QuicMetadata, QuicP
 
     let mut header_len = after_scid;
     let mut token_len = None;
-    if packet_type == QuicPacketType::Initial && after_scid < input.len() {
+    if packet_type == QuicPacketType::Initial {
+        if after_scid >= input.len() {
+            return Err(QuicParseError::TruncatedHeader {
+                expected: after_scid + 1,
+                actual: input.len(),
+            });
+        }
         let (tlen, consumed) = parse_quic_varint(&input[after_scid..])?;
         let tlen_usize = usize::try_from(tlen).unwrap_or(usize::MAX);
         let token_end = after_scid
@@ -569,6 +579,7 @@ mod tests {
         pkt.extend_from_slice(&dcid);
         pkt.push(8);
         pkt.extend_from_slice(&scid);
+        pkt.push(0x00); // Token Length = 0
 
         let meta = parse_quic_header(&pkt, None).expect("parse Initial");
         assert_eq!(meta.header_form, QuicHeaderForm::Long);
@@ -576,7 +587,7 @@ mod tests {
         assert_eq!(meta.version, Some(QUIC_VERSION_1));
         assert_eq!(meta.destination_cid.as_deref(), Some("0102030405060708"));
         assert_eq!(meta.source_cid.as_deref(), Some("aabbccddeeff1122"));
-        assert_eq!(meta.token_len, None);
+        assert_eq!(meta.token_len, Some(0));
 
         let (raw_dcid, raw_scid) = extract_connection_ids(&pkt, None).expect("extract CIDs");
         assert_eq!(raw_dcid, Some(dcid.to_vec()));
@@ -714,6 +725,100 @@ mod tests {
         assert_eq!(
             parse_quic_header(&[0x00, 0x01, 0x02], Some(2)),
             Err(QuicParseError::InvalidFixedBit { first_byte: 0x00 })
+        );
+    }
+
+    #[test]
+    fn test_initial_packet_requires_token_length_and_token_bytes() {
+        // Initial packet ending right after SCID (no Token Length varint)
+        let base = vec![0xC0, 0x00, 0x00, 0x00, 0x01, 2, 0x01, 0x02, 2, 0x03, 0x04];
+        assert!(matches!(
+            parse_quic_header(&base, None),
+            Err(QuicParseError::TruncatedHeader {
+                expected: 12,
+                actual: 11
+            })
+        ));
+
+        // Initial packet with truncated 2-byte Token Length varint (0x40 needs 2 bytes)
+        let mut trunc_varint = base.clone();
+        trunc_varint.push(0x40);
+        assert_eq!(
+            parse_quic_header(&trunc_varint, None),
+            Err(QuicParseError::TruncatedVarint {
+                expected: 2,
+                actual: 1
+            })
+        );
+
+        // Initial packet declaring 5-byte token with only 2 bytes present
+        let mut trunc_token = base;
+        trunc_token.extend_from_slice(&[0x05, 0xaa, 0xbb]);
+        assert_eq!(
+            parse_quic_header(&trunc_token, None),
+            Err(QuicParseError::TruncatedHeader {
+                expected: 17,
+                actual: 14
+            })
+        );
+    }
+
+    #[test]
+    fn test_version_negotiation_bounds_and_short_header_cid_limits() {
+        // Version Negotiation with more than QUIC_MAX_VERSION_NEGOTIATION_VERSIONS entries
+        let mut vn = vec![0x80, 0x00, 0x00, 0x00, 0x00, 0, 0];
+        let total = QUIC_MAX_VERSION_NEGOTIATION_VERSIONS + 16;
+        for i in 0..total {
+            vn.extend_from_slice(&(i as u32 + 1).to_be_bytes());
+        }
+        let meta = parse_quic_header(&vn, None).expect("parse bounded Version Negotiation");
+        assert_eq!(
+            meta.supported_versions.len(),
+            QUIC_MAX_VERSION_NEGOTIATION_VERSIONS
+        );
+        assert_eq!(meta.supported_versions[0], 1);
+        assert_eq!(
+            meta.supported_versions[QUIC_MAX_VERSION_NEGOTIATION_VERSIONS - 1],
+            QUIC_MAX_VERSION_NEGOTIATION_VERSIONS as u32
+        );
+
+        // Non-multiple-of-4 trailing bytes in Version Negotiation
+        let bad_vn = vec![0x80, 0x00, 0x00, 0x00, 0x00, 0, 0, 0x01, 0x02];
+        assert_eq!(
+            parse_quic_header(&bad_vn, None),
+            Err(QuicParseError::InvalidVersionNegotiation { trailing_bytes: 2 })
+        );
+
+        // Short header with exact max CID len (20) succeeds
+        let mut short_20 = vec![0x40];
+        short_20.extend_from_slice(&[0xAB; 20]);
+        let short_meta = parse_quic_header(&short_20, Some(20)).expect("20-byte short DCID ok");
+        assert_eq!(short_meta.header_len, 21);
+        assert_eq!(short_meta.destination_cid.as_deref().unwrap().len(), 40);
+
+        // Short header with fixed_short_dcid_len = 21 fails in both parser and extractor
+        assert_eq!(
+            parse_quic_header(&short_20, Some(21)),
+            Err(QuicParseError::InvalidCidLength {
+                kind: "fixed_short_dcid",
+                len: 21
+            })
+        );
+        assert_eq!(
+            extract_connection_ids(&short_20, Some(21)),
+            Err(QuicParseError::InvalidCidLength {
+                kind: "fixed_short_dcid",
+                len: 21
+            })
+        );
+
+        // Short header truncated before declared fixed_short_dcid_len
+        assert_eq!(
+            parse_quic_header(&[0x40, 0x01, 0x02], Some(8)),
+            Err(QuicParseError::TruncatedHeader {
+                expected: 9,
+                actual: 3
+            })
         );
     }
 }

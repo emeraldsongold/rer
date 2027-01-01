@@ -977,4 +977,71 @@ mod tests {
         let err_addr = parse_address(&bad_addr).expect_err("non-alphanumeric single address");
         assert!(err_addr.is_invalid_callsign());
     }
+
+    #[test]
+    fn test_malformed_ax25_headers_and_address_limits() {
+        // Destination address has extension (last) bit set
+        let dest_last = encode_address("CQ", 0, false, true).expect("encode dest");
+        let src = encode_address("N0CALL", 0, false, true).expect("encode src");
+        let mut bad_dest_last = Vec::new();
+        bad_dest_last.extend_from_slice(&dest_last);
+        bad_dest_last.extend_from_slice(&src);
+        bad_dest_last.push(AX25_CTRL_UI);
+        assert!(matches!(
+            parse_ax25_frame(&bad_dest_last),
+            Err(Ax25ParseError::InvalidAddress(_))
+        ));
+
+        // Source extension bit cleared (expects digipeater), but buffer ends early
+        let dest = encode_address("CQ", 0, false, false).expect("encode dest");
+        let src_more = encode_address("N0CALL", 0, false, false).expect("encode src");
+        let mut trunc_digi = Vec::new();
+        trunc_digi.extend_from_slice(&dest);
+        trunc_digi.extend_from_slice(&src_more);
+        trunc_digi.extend_from_slice(&[0x40; 3]); // only 3 of 7 digipeater bytes
+        assert_eq!(
+            parse_ax25_frame(&trunc_digi),
+            Err(Ax25ParseError::TruncatedPacket)
+        );
+
+        // 9 digipeaters present on wire -> TooManyDigipeaters on parse
+        let mut too_many = Vec::new();
+        too_many.extend_from_slice(&dest);
+        too_many.extend_from_slice(&src_more);
+        for i in 1..=9 {
+            let digi =
+                encode_address(&format!("DIGI{i}"), i as u8, false, i == 9).expect("encode digi");
+            too_many.extend_from_slice(&digi);
+        }
+        too_many.push(AX25_CTRL_UI);
+        assert_eq!(
+            parse_ax25_frame(&too_many),
+            Err(Ax25ParseError::TooManyDigipeaters)
+        );
+
+        // Non-trailing space inside callsign
+        let bad_space = [b'W' << 1, b' ' << 1, b'1' << 1, 0x40, 0x40, 0x40, 0x61];
+        assert!(matches!(
+            parse_address(&bad_space),
+            Err(Ax25ParseError::InvalidCallsign(_))
+        ));
+
+        // All-space empty callsign
+        let empty_call = [0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x61];
+        assert!(matches!(
+            parse_address(&empty_call),
+            Err(Ax25ParseError::InvalidCallsign(_))
+        ));
+
+        // Address field ends right at buffer end (missing control byte)
+        let digi_last = encode_address("WIDE1", 1, false, true).expect("encode digi");
+        let mut missing_ctrl = Vec::new();
+        missing_ctrl.extend_from_slice(&dest);
+        missing_ctrl.extend_from_slice(&src_more);
+        missing_ctrl.extend_from_slice(&digi_last);
+        assert_eq!(
+            parse_ax25_frame(&missing_ctrl),
+            Err(Ax25ParseError::TruncatedPacket)
+        );
+    }
 }
