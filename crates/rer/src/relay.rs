@@ -1752,6 +1752,9 @@ fn process_mqtt_ingress(payload: &[u8], ctx: &MqttIngressContext<'_>) -> Option<
                     MqttParseError::VariableByteIntegerOverflow => {
                         "malformed MQTT variable byte integer: length field exceeds 4 bytes or overflows".to_string()
                     }
+                    MqttParseError::NonMinimalVariableByteInteger => {
+                        "malformed MQTT variable byte integer: non-minimal encoding".to_string()
+                    }
                 };
                 eprintln!(
                     "[stream {}] Dropped invalid MQTT {} packet: {}",
@@ -1785,6 +1788,10 @@ fn process_mqtt_ingress(payload: &[u8], ctx: &MqttIngressContext<'_>) -> Option<
                     }
                     MqttParseError::VariableByteIntegerOverflow => {
                         "MQTT validation failed (passthrough): variable byte integer overflow"
+                            .to_string()
+                    }
+                    MqttParseError::NonMinimalVariableByteInteger => {
+                        "MQTT validation failed (passthrough): non-minimal variable byte integer"
                             .to_string()
                     }
                 };

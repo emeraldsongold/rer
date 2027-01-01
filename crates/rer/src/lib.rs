@@ -76,10 +76,11 @@ pub use dnp3::{
     calculate_crc, compute_crc, dnp3_crc, encode_dnp3_frame, encode_ft3_header, parse_dnp3,
     parse_dnp3_frame, parse_dnp3_header, parse_frame as parse_dnp3_lpdu_frame, parse_ft3_header,
     parse_link_header, parse_transport_control, parse_transport_header, parse_user_data_block,
-    Dnp3Frame, Dnp3LinkHeader, Dnp3Metadata, Dnp3ParseError, Dnp3TransportHeader,
-    Dnp3UserDataBlock, TransportHeader, CRC_POLYNOMIAL, DNP3_BLOCK_SIZE, DNP3_CRC_POLY,
-    DNP3_HEADER_DATA_LEN, DNP3_HEADER_LEN, DNP3_MAX_FRAME_LEN, DNP3_MAX_LENGTH, DNP3_MIN_FRAME_LEN,
-    DNP3_MIN_LENGTH, DNP3_SYNC, DNP3_SYNC_0, DNP3_SYNC_1,
+    try_encode_dnp3_frame, Dnp3Frame, Dnp3LinkHeader, Dnp3Metadata, Dnp3ParseError,
+    Dnp3TransportHeader, Dnp3UserDataBlock, TransportHeader, CRC_POLYNOMIAL, DNP3_BLOCK_SIZE,
+    DNP3_CRC_POLY, DNP3_HEADER_DATA_LEN, DNP3_HEADER_LEN, DNP3_MAX_FRAME_LEN, DNP3_MAX_LENGTH,
+    DNP3_MAX_USER_DATA_LEN, DNP3_MIN_FRAME_LEN, DNP3_MIN_LENGTH, DNP3_SYNC, DNP3_SYNC_0,
+    DNP3_SYNC_1,
 };
 pub use framing::{
     encode_frame, encode_kiss_frame, read_ccsds_frame, read_dnp3_frame, read_frame,
@@ -122,10 +123,11 @@ pub use mavlink::{
 pub use modbus::{
     encode_modbus_exception_response, encode_modbus_frame, parse_frame, parse_mbap_header,
     parse_mbap_header_with_fc, parse_modbus, parse_modbus_frame, parse_modbus_header,
-    parse_modbus_pdu, parse_modbus_response, parse_pdu, ExceptionCode, MbapHeader, ModbusException,
-    ModbusExceptionCode, ModbusFrame, ModbusMetadata, ModbusParseError, ModbusPdu, MBAP_HEADER_LEN,
-    MODBUS_FC_READ_HOLDING_REGISTERS, MODBUS_MAX_FRAME_LEN, MODBUS_MAX_LENGTH,
-    MODBUS_MIN_FRAME_LEN, MODBUS_MIN_LENGTH, MODBUS_PROTOCOL_ID,
+    parse_modbus_pdu, parse_modbus_response, parse_pdu, try_encode_modbus_frame, ExceptionCode,
+    MbapHeader, ModbusException, ModbusExceptionCode, ModbusFrame, ModbusMetadata,
+    ModbusParseError, ModbusPdu, MBAP_HEADER_LEN, MODBUS_FC_READ_HOLDING_REGISTERS,
+    MODBUS_MAX_FRAME_LEN, MODBUS_MAX_LENGTH, MODBUS_MAX_PDU_DATA_LEN, MODBUS_MIN_FRAME_LEN,
+    MODBUS_MIN_LENGTH, MODBUS_PROTOCOL_ID,
 };
 pub use mqtt::{
     decode_variable_byte_integer, decode_variable_length_integer, decode_varint,

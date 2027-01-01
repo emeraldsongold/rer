@@ -141,12 +141,18 @@ fn test_criterion4_transport_control_fir_fin_sequence() {
     // Acceptance criterion 4:
     // In crates/rer/src/dnp3.rs, parsing an FT3 user data block containing transport control
     // octet 0xC0 extracts first segment flag FIR, final segment flag FIN, and transport sequence number 0.
-    let user_data_block = [0xC0, 0x01, 0x02, 0x03];
+    let payload = [0xC0, 0x01, 0x02, 0x03];
+    let crc = calculate_crc(&payload);
+    let mut user_data_block = payload.to_vec();
+    user_data_block.extend_from_slice(&crc.to_le_bytes());
     let block = parse_user_data_block(&user_data_block).expect("parse_user_data_block");
     assert!(block.fir);
     assert!(block.fin);
     assert_eq!(block.sequence, 0);
     assert_eq!(block.sequence_number, 0);
+    assert_eq!(block.data, payload);
+    assert_eq!(block.crc, Some(crc));
+    assert!(block.crc_valid);
 
     // Direct methods on block
     assert!(block.fir());

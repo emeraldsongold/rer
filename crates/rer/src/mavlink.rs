@@ -7,8 +7,13 @@
 //!
 //! In accordance with SPEC §14, RER implements passive metadata inspection of MAVLink
 //! packet headers. RER does not implement complete message payload decoding across dialect-specific
-//! XML message definitions, autonomous vehicle control, autopilot session management, or
+//! XML message definitions, CRC-16/MCRF4XX checksum verification (which requires dialect-specific
+//! `CRC_EXTRA` bytes), autonomous vehicle control, autopilot session management, or
 //! end-to-end cryptographic signature generation. Forwarded datagrams are transmitted byte-unmodified.
+//!
+//! Consequently, `Ok(_)` from [`parse_mavlink_header`] and [`MavlinkParseStatus::Valid`] from
+//! [`evaluate_mavlink_header`] indicate **header-syntax and framing-length validity only** — the
+//! trailing CRC-16/MCRF4XX checksum is **unverified**.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -199,13 +204,19 @@ impl fmt::Display for MavlinkParseWarning {
 
 impl std::error::Error for MavlinkParseWarning {}
 
-/// Evaluation parse status distinguishing valid packets, parse warnings, and errors without panicking.
+/// Evaluation parse status distinguishing header-syntax validity, parse warnings, and errors
+/// without panicking.
+///
+/// Note that [`Self::Valid`] and [`Self::Warning`] confirm header syntax and declared wire length
+/// only; MAVLink's CRC-16/MCRF4XX checksum (requiring dialect-specific `CRC_EXTRA`) is not verified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MavlinkParseStatus {
-    /// Packet is valid with no parse warnings.
+    /// Header syntax and declared packet length are valid with no parse warnings
+    /// (CRC-16/MCRF4XX checksum is not verified).
     Valid,
-    /// Packet parsed successfully but carries a warning (e.g. unknown incompatibility flags).
+    /// Header syntax and declared packet length are valid but carry a warning
+    /// (e.g. unknown incompatibility flags; CRC-16/MCRF4XX checksum is not verified).
     Warning(MavlinkParseWarning),
     /// Buffer does not begin with a valid MAVLink magic start byte (0xFE or 0xFD).
     InvalidMagic,
@@ -214,10 +225,24 @@ pub enum MavlinkParseStatus {
 }
 
 impl MavlinkParseStatus {
-    /// Returns true if the status is [`Self::Valid`].
+    /// Returns true if the status is [`Self::Valid`] (header syntax valid; CRC-16/MCRF4XX unverified).
     #[must_use]
     pub const fn is_valid(&self) -> bool {
         matches!(self, Self::Valid)
+    }
+
+    /// Returns true if header syntax and declared length are valid (with or without warnings).
+    /// This does **not** imply CRC-16/MCRF4XX verification.
+    #[must_use]
+    pub const fn is_header_syntax_valid(&self) -> bool {
+        matches!(self, Self::Valid | Self::Warning(_))
+    }
+
+    /// Always returns `false`: this parser inspects header syntax only and does not verify
+    /// MAVLink's dialect-dependent CRC-16/MCRF4XX checksum.
+    #[must_use]
+    pub const fn is_crc_verified(&self) -> bool {
+        false
     }
 
     /// Returns true if the status is [`Self::Warning`].
@@ -456,6 +481,13 @@ impl MavlinkHeader {
         self.warning().is_some()
     }
 
+    /// Always returns `false`: MAVLink's CRC-16/MCRF4XX checksum (requiring dialect-specific
+    /// `CRC_EXTRA`) is not verified by the header-syntax parser.
+    #[must_use]
+    pub const fn is_crc_verified(&self) -> bool {
+        false
+    }
+
     /// Serializes the header into raw octets.
     #[must_use]
     pub fn to_header_bytes(&self) -> Vec<u8> {
@@ -549,6 +581,10 @@ pub fn encode_mavlink2_header(
 }
 
 /// Parses a MAVLink 1 or MAVLink 2 packet header from an input buffer.
+///
+/// Validates **header syntax and declared packet length only**. The trailing
+/// CRC-16/MCRF4XX checksum is **not** verified because it requires dialect-specific
+/// `CRC_EXTRA` values not present in the packet header.
 ///
 /// # Errors
 ///
@@ -1521,5 +1557,73 @@ mod tests {
         );
         assert_eq!(tracker2.gap_count(sys, comp), 3);
         assert_eq!(tracker2.last_sequence(sys, comp), Some(2));
+    }
+
+    #[test]
+    fn test_mavlink_truncated_invalid_and_unverified_crc() {
+        // Empty buffer and invalid magic marker
+        assert_eq!(
+            parse_mavlink_header(&[]).unwrap_err(),
+            MavlinkParseError::TruncatedPacket
+        );
+        assert_eq!(
+            evaluate_mavlink_header(&[]).0,
+            MavlinkParseStatus::Truncated
+        );
+        assert_eq!(
+            parse_mavlink_header(&[0x00, 0x00, 0x00]).unwrap_err(),
+            MavlinkParseError::InvalidMagicMarker
+        );
+        assert_eq!(
+            evaluate_mavlink_header(&[0xAA]).0,
+            MavlinkParseStatus::InvalidMagic
+        );
+
+        // Truncated MAVLink 1 headers and payloads
+        for len in 1..MAVLINK_V1_OVERHEAD {
+            let mut buf = vec![0u8; len];
+            buf[0] = MAVLINK_STX_V1;
+            assert_eq!(
+                parse_mavlink_header(&buf).unwrap_err(),
+                MavlinkParseError::TruncatedPacket
+            );
+        }
+
+        // Valid MAVLink 1 header syntax with arbitrary CRC bytes:
+        // parser reports header-syntax valid and explicitly marks CRC unverified.
+        let v1_pkt = [MAVLINK_STX_V1, 0x00, 0x01, 0x02, 0x03, 0x04, 0xDE, 0xAD];
+        let (status, header) = evaluate_mavlink_header(&v1_pkt);
+        assert_eq!(status, MavlinkParseStatus::Valid);
+        assert!(status.is_header_syntax_valid());
+        assert!(!status.is_crc_verified());
+        let hdr = header.expect("header syntax must parse");
+        assert!(!hdr.is_crc_verified());
+
+        // Truncated MAVLink 2 headers (unsigned and signed)
+        for len in 1..MAVLINK_V2_OVERHEAD_UNSIGNED {
+            let mut buf = vec![0u8; len];
+            buf[0] = MAVLINK_STX_V2;
+            assert_eq!(
+                parse_mavlink_header(&buf).unwrap_err(),
+                MavlinkParseError::TruncatedPacket
+            );
+        }
+        let mut v2_signed_short = [0u8; MAVLINK_V2_OVERHEAD_SIGNED - 1];
+        v2_signed_short[0] = MAVLINK_STX_V2;
+        v2_signed_short[2] = MAVLINK_IFLAG_SIGNED;
+        assert_eq!(
+            parse_mavlink_header(&v2_signed_short).unwrap_err(),
+            MavlinkParseError::TruncatedPacket
+        );
+
+        // Unknown incompatibility flag yields Warning with header-syntax valid & CRC unverified
+        let mut v2_warn = [0u8; MAVLINK_V2_OVERHEAD_UNSIGNED];
+        v2_warn[0] = MAVLINK_STX_V2;
+        v2_warn[2] = 0x02; // unknown incompat flag bit
+        let (w_status, w_hdr) = evaluate_mavlink_header(&v2_warn);
+        assert!(w_status.is_warning());
+        assert!(w_status.is_header_syntax_valid());
+        assert!(!w_status.is_crc_verified());
+        assert!(!w_hdr.expect("warning preserves header").is_crc_verified());
     }
 }
