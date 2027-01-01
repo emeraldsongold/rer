@@ -727,7 +727,29 @@ impl SrtHandshake {
         pkt.extend_from_slice(&self.to_payload_bytes());
         pkt
     }
+
+    /// Redacts identifying SRT handshake metadata (socket IDs, SYN cookie, peer IP, stream ID).
+    pub fn redact_metadata(&mut self) {
+        self.srt_socket_id = 0;
+        self.source_socket_id = 0;
+        self.syn_cookie = 0;
+        self.peer_ip = [0u8; 16];
+        self.peer_ip_address = [0u8; 16];
+        if self.stream_id.is_some() {
+            self.stream_id = Some(SRT_REDACTED_STREAM_ID.to_string());
+        }
+    }
+
+    /// Returns a copy of this handshake with identifying metadata redacted.
+    #[must_use]
+    pub fn with_redacted_metadata(mut self) -> Self {
+        self.redact_metadata();
+        self
+    }
 }
+
+/// Placeholder string used when redacting SRT Stream ID metadata.
+pub const SRT_REDACTED_STREAM_ID: &str = "[redacted]";
 
 /// Unified parsed representation of an SRT 16-byte fixed header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -775,6 +797,30 @@ impl SrtHeader {
     #[must_use]
     pub const fn is_data(&self) -> bool {
         !self.is_control
+    }
+
+    /// Redacts identifying SRT metadata (socket IDs, SYN cookie, stream ID, and nested handshake).
+    pub fn redact_metadata(&mut self) {
+        self.destination_socket_id = 0;
+        if self.srt_socket_id.is_some() {
+            self.srt_socket_id = Some(0);
+        }
+        if self.syn_cookie.is_some() {
+            self.syn_cookie = Some(0);
+        }
+        if self.stream_id.is_some() {
+            self.stream_id = Some(SRT_REDACTED_STREAM_ID.to_string());
+        }
+        if let Some(ref mut hs) = self.handshake {
+            hs.redact_metadata();
+        }
+    }
+
+    /// Returns a copy of this header with identifying metadata redacted.
+    #[must_use]
+    pub fn with_redacted_metadata(mut self) -> Self {
+        self.redact_metadata();
+        self
     }
 
     #[must_use]
