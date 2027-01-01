@@ -32,7 +32,16 @@ pub const RTP_SEQUENCE_MODULUS: u64 = 65536;
 /// Maximum number of Contributing Source (CSRC) identifiers (4 bits in CC field: 0..=15).
 pub const RTP_MAX_CSRC_COUNT: usize = 15;
 
-/// Errors encountered when parsing an RTP packet header.
+/// Maximum RTP header extension length in 32-bit words (16 KiB).
+pub const RTP_MAX_EXTENSION_WORDS: usize = 4096;
+
+/// Maximum RTP header extension length in bytes (16 KiB).
+pub const RTP_MAX_EXTENSION_BYTES: usize = RTP_MAX_EXTENSION_WORDS * 4;
+
+/// Maximum number of SSRCs tracked concurrently by [`RtpSessionSequenceTracker`].
+pub const RTP_MAX_TRACKED_SSRCS: usize = 4096;
+
+/// Errors encountered when parsing or encoding an RTP packet header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RtpParseError {
     /// Buffer is shorter than the mandatory 12-octet fixed header.
@@ -45,6 +54,12 @@ pub enum RtpParseError {
     TruncatedExtensionHeader,
     /// Extension length field specifies more extension data bytes than available in buffer.
     TruncatedExtensionData,
+    /// Extension length exceeds [`RTP_MAX_EXTENSION_WORDS`].
+    ExtensionTooLarge { length_words: u16, max_words: usize },
+    /// CSRC list length exceeds [`RTP_MAX_CSRC_COUNT`] (15).
+    TooManyCsrcs,
+    /// Extension data length is not a multiple of 4 octets (32-bit word alignment).
+    MisalignedExtension,
     /// Declared padding length exceeds available packet payload bytes.
     TruncatedPadding,
 }
@@ -115,6 +130,9 @@ impl RtpParseError {
             Self::TruncatedCsrcList => RtpParseStatus::TruncatedCsrcList,
             Self::TruncatedExtensionHeader => RtpParseStatus::TruncatedExtensionHeader,
             Self::TruncatedExtensionData => RtpParseStatus::TruncatedExtensionData,
+            Self::ExtensionTooLarge { .. } | Self::TooManyCsrcs | Self::MisalignedExtension => {
+                RtpParseStatus::Malformed
+            }
             Self::TruncatedPadding => RtpParseStatus::TruncatedPadding,
         }
     }
@@ -148,6 +166,27 @@ impl fmt::Display for RtpParseError {
                 write!(
                     f,
                     "truncated extension data: buffer shorter than declared extension length"
+                )
+            }
+            Self::ExtensionTooLarge {
+                length_words,
+                max_words,
+            } => {
+                write!(
+                    f,
+                    "RTP extension too large: {length_words} words exceeds maximum {max_words}"
+                )
+            }
+            Self::TooManyCsrcs => {
+                write!(
+                    f,
+                    "too many CSRC identifiers: exceeds maximum {RTP_MAX_CSRC_COUNT}"
+                )
+            }
+            Self::MisalignedExtension => {
+                write!(
+                    f,
+                    "misaligned RTP extension data: length must be a multiple of 4 bytes"
                 )
             }
             Self::TruncatedPadding => {
@@ -428,7 +467,9 @@ impl RtpHeader {
     /// Returns a slice of the extension data bytes, if present.
     #[must_use]
     pub fn extension_data(&self) -> Option<&[u8]> {
-        self.extension_data.as_deref()
+        self.extension_data
+            .as_deref()
+            .or_else(|| self.header_extension.as_ref().map(|e| e.data.as_slice()))
     }
 
     /// Returns the structured header extension, if present.
@@ -449,15 +490,30 @@ impl RtpHeader {
         self.payload_offset
     }
 
+    /// Redacts source identifiers (SSRC and CSRC list) by zeroing them in place.
+    pub fn redact_identifiers(&mut self) {
+        self.ssrc = 0;
+        self.csrc_list.fill(0);
+    }
+
+    /// Returns a copy of this header with SSRC and CSRC identifiers redacted.
+    #[must_use]
+    pub fn with_redacted_identifiers(mut self) -> Self {
+        self.redact_identifiers();
+        self
+    }
+
     /// Encodes this RTP header into bytes.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.header_length);
+        let csrc_slice = &self.csrc_list[..self.csrc_list.len().min(RTP_MAX_CSRC_COUNT)];
+        let csrc_count = csrc_slice.len() as u8;
 
         let byte0 = (self.version << 6)
             | (u8::from(self.padding) << 5)
             | (u8::from(self.extension) << 4)
-            | (self.csrc_count & 0x0F);
+            | (csrc_count & 0x0F);
         let byte1 = (u8::from(self.marker) << 7) | (self.payload_type & 0x7F);
 
         bytes.push(byte0);
@@ -466,7 +522,7 @@ impl RtpHeader {
         bytes.extend_from_slice(&self.timestamp.to_be_bytes());
         bytes.extend_from_slice(&self.ssrc.to_be_bytes());
 
-        for &csrc in &self.csrc_list {
+        for &csrc in csrc_slice {
             bytes.extend_from_slice(&csrc.to_be_bytes());
         }
 
@@ -592,7 +648,7 @@ pub fn parse_rtp_header(data: &[u8]) -> Result<RtpHeader, RtpParseError> {
 
     // Header extension validation and extraction (RFC 3550 §5.3.1)
     let mut extension_profile = None;
-    let mut extension_data = None;
+    let extension_data = None;
     let mut header_extension = None;
 
     if extension {
@@ -601,8 +657,14 @@ pub fn parse_rtp_header(data: &[u8]) -> Result<RtpHeader, RtpParseError> {
         }
 
         let prof = u16::from_be_bytes([data[offset], data[offset + 1]]);
-        let length_words = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
-        let ext_data_len = length_words * 4;
+        let length_words = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
+        if usize::from(length_words) > RTP_MAX_EXTENSION_WORDS {
+            return Err(RtpParseError::ExtensionTooLarge {
+                length_words,
+                max_words: RTP_MAX_EXTENSION_WORDS,
+            });
+        }
+        let ext_data_len = usize::from(length_words) * 4;
         offset += 4;
 
         if data.len() < offset + ext_data_len {
@@ -613,7 +675,6 @@ pub fn parse_rtp_header(data: &[u8]) -> Result<RtpHeader, RtpParseError> {
         offset += ext_data_len;
 
         extension_profile = Some(prof);
-        extension_data = Some(ext_bytes.clone());
         header_extension = Some(RtpHeaderExtension {
             profile: prof,
             data: ext_bytes,
@@ -696,8 +757,10 @@ pub fn evaluate_rtp_header(data: &[u8]) -> (RtpParseStatus, Option<RtpHeader>) {
 }
 
 /// Evaluates raw payload bytes, returning [`RtpParseStatus`] without panicking.
+///
+/// Validates both header fields and trailing padding bounds when the padding bit is set.
 pub fn evaluate_payload(data: &[u8]) -> RtpParseStatus {
-    match parse_rtp_header(data) {
+    match parse_rtp_packet(data) {
         Ok(_) => RtpParseStatus::Valid,
         Err(err) => err.status(),
     }
@@ -706,6 +769,58 @@ pub fn evaluate_payload(data: &[u8]) -> RtpParseStatus {
 /// Alias for [`evaluate_payload`].
 pub fn evaluate_rtp_payload(data: &[u8]) -> RtpParseStatus {
     evaluate_payload(data)
+}
+
+/// Encodes an RTP header into a newly allocated byte vector with validation.
+///
+/// # Errors
+/// Returns [`RtpParseError::UnsupportedVersion`] if `version != 2`,
+/// [`RtpParseError::TooManyCsrcs`] if `csrc_list.len() > 15`,
+/// [`RtpParseError::MisalignedExtension`] if extension data length is not a multiple of 4 bytes, or
+/// [`RtpParseError::ExtensionTooLarge`] if extension data exceeds [`RTP_MAX_EXTENSION_BYTES`].
+#[allow(clippy::too_many_arguments)]
+pub fn try_encode_rtp_header(
+    version: u8,
+    padding: bool,
+    extension: bool,
+    marker: bool,
+    payload_type: u8,
+    sequence_number: u16,
+    timestamp: u32,
+    ssrc: u32,
+    csrc_list: &[u32],
+    extension_header: Option<(u16, &[u8])>,
+) -> Result<Vec<u8>, RtpParseError> {
+    if version != RTP_VERSION_2 {
+        return Err(RtpParseError::UnsupportedVersion(version));
+    }
+    if csrc_list.len() > RTP_MAX_CSRC_COUNT {
+        return Err(RtpParseError::TooManyCsrcs);
+    }
+    if let Some((_, ext_data)) = extension_header {
+        if ext_data.len() % 4 != 0 {
+            return Err(RtpParseError::MisalignedExtension);
+        }
+        let words = ext_data.len() / 4;
+        if words > RTP_MAX_EXTENSION_WORDS {
+            return Err(RtpParseError::ExtensionTooLarge {
+                length_words: u16::try_from(words).unwrap_or(u16::MAX),
+                max_words: RTP_MAX_EXTENSION_WORDS,
+            });
+        }
+    }
+    Ok(encode_rtp_header(
+        version,
+        padding,
+        extension,
+        marker,
+        payload_type,
+        sequence_number,
+        timestamp,
+        ssrc,
+        csrc_list,
+        extension_header,
+    ))
 }
 
 /// Encodes an RTP header into a newly allocated byte vector.
@@ -723,9 +838,13 @@ pub fn encode_rtp_header(
     csrc_list: &[u32],
     extension_header: Option<(u16, &[u8])>,
 ) -> Vec<u8> {
-    let csrc_count = (csrc_list.len() & 0x0F) as u8;
-    let ext_len = extension_header.map_or(0, |(_, d)| 4 + d.len());
-    let mut bytes = Vec::with_capacity(12 + csrc_list.len() * 4 + ext_len);
+    let bounded_csrcs = &csrc_list[..csrc_list.len().min(RTP_MAX_CSRC_COUNT)];
+    let csrc_count = bounded_csrcs.len() as u8;
+    let ext_len = extension_header.map_or(0, |(_, d)| {
+        let aligned = (d.len().min(RTP_MAX_EXTENSION_BYTES) + 3) & !3;
+        4 + aligned
+    });
+    let mut bytes = Vec::with_capacity(12 + bounded_csrcs.len() * 4 + ext_len);
 
     let byte0 = (version << 6)
         | (u8::from(padding) << 5)
@@ -739,15 +858,18 @@ pub fn encode_rtp_header(
     bytes.extend_from_slice(&timestamp.to_be_bytes());
     bytes.extend_from_slice(&ssrc.to_be_bytes());
 
-    for &csrc in csrc_list {
+    for &csrc in bounded_csrcs {
         bytes.extend_from_slice(&csrc.to_be_bytes());
     }
 
     if let Some((profile, ext_data)) = extension_header {
+        let clamped = &ext_data[..ext_data.len().min(RTP_MAX_EXTENSION_BYTES)];
+        let pad_len = (4 - (clamped.len() % 4)) % 4;
+        let length_words = ((clamped.len() + pad_len) / 4) as u16;
         bytes.extend_from_slice(&profile.to_be_bytes());
-        let length_words = (ext_data.len() / 4) as u16;
         bytes.extend_from_slice(&length_words.to_be_bytes());
-        bytes.extend_from_slice(ext_data);
+        bytes.extend_from_slice(clamped);
+        bytes.extend(std::iter::repeat(0u8).take(pad_len));
     }
 
     bytes
@@ -1017,26 +1139,75 @@ impl RtpSequenceTracker {
 }
 
 /// Multi-stream sequence tracker managing independent [`RtpSequenceTracker`] instances keyed by SSRC.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// The number of concurrently tracked SSRCs is bounded by `max_ssrcs` (defaults to
+/// [`RTP_MAX_TRACKED_SSRCS`]); when inserting a new SSRC at capacity, the oldest entry is evicted.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtpSessionSequenceTracker {
     trackers: HashMap<u32, RtpSequenceTracker>,
+    insertion_order: VecDeque<u32>,
+    max_ssrcs: usize,
+}
+
+impl Default for RtpSessionSequenceTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RtpSessionSequenceTracker {
-    /// Creates a new multi-SSRC session tracker.
+    /// Creates a new multi-SSRC session tracker bounded by [`RTP_MAX_TRACKED_SSRCS`].
     #[must_use]
     pub fn new() -> Self {
+        Self::with_capacity(RTP_MAX_TRACKED_SSRCS)
+    }
+
+    /// Creates a new multi-SSRC session tracker bounded by `max_ssrcs`.
+    #[must_use]
+    pub fn with_capacity(max_ssrcs: usize) -> Self {
         Self {
             trackers: HashMap::new(),
+            insertion_order: VecDeque::new(),
+            max_ssrcs: max_ssrcs.max(1),
         }
+    }
+
+    /// Returns the maximum number of SSRCs tracked concurrently.
+    #[must_use]
+    pub const fn max_ssrcs(&self) -> usize {
+        self.max_ssrcs
+    }
+
+    /// Returns the number of SSRCs currently tracked.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.trackers.len()
+    }
+
+    /// Returns true if no SSRCs are currently tracked.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.trackers.is_empty()
     }
 
     /// Records a sequence number for a specific SSRC.
     pub fn record_sequence(&mut self, ssrc: u32, seq: u16) -> SequenceTrackingEvent {
+        if !self.trackers.contains_key(&ssrc) {
+            while self.trackers.len() >= self.max_ssrcs {
+                if let Some(evicted) = self.insertion_order.pop_front() {
+                    self.trackers.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.insertion_order.push_back(ssrc);
+            self.trackers
+                .insert(ssrc, RtpSequenceTracker::with_ssrc(ssrc));
+        }
         let tracker = self
             .trackers
-            .entry(ssrc)
-            .or_insert_with(|| RtpSequenceTracker::with_ssrc(ssrc));
+            .get_mut(&ssrc)
+            .expect("tracker inserted above");
         tracker.record_sequence(seq)
     }
 
@@ -1125,6 +1296,7 @@ impl RtpSessionSequenceTracker {
     /// Clears all SSRC trackers.
     pub fn reset(&mut self) {
         self.trackers.clear();
+        self.insertion_order.clear();
     }
 }
 
@@ -1271,7 +1443,7 @@ mod tests {
         assert!(header.extension_flag());
         assert_eq!(header.extension_profile, Some(profile));
         assert_eq!(header.extension_profile(), Some(profile));
-        assert_eq!(header.extension_data, Some(ext_data.clone()));
+        assert_eq!(header.extension_data, None);
         assert_eq!(header.extension_data(), Some(ext_data.as_slice()));
 
         let ext = header.header_extension.as_ref().expect("header extension");
@@ -1287,7 +1459,8 @@ mod tests {
         buf_empty_ext.extend_from_slice(&0u16.to_be_bytes()); // length = 0 words
         let header2 = parse_rtp_header(&buf_empty_ext).expect("4-byte ext header length 0");
         assert_eq!(header2.extension_profile, Some(profile_empty));
-        assert_eq!(header2.extension_data, Some(vec![]));
+        assert_eq!(header2.extension_data, None);
+        assert_eq!(header2.extension_data(), Some([].as_slice()));
     }
 
     #[test]

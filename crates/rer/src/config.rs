@@ -2417,6 +2417,18 @@ impl Config {
                                 });
                             }
                         }
+
+                        if quic.filter_connection_ids.is_some()
+                            && quic.fixed_short_dcid_len.is_none()
+                            && packet_types
+                                .iter()
+                                .any(|pt| pt.eq_ignore_ascii_case("short"))
+                        {
+                            errors.push(ValidationError {
+                                path: format!("{}.quic.fixed_short_dcid_len", stream_prefix),
+                                reason: "fixed_short_dcid_len must be set when filtering Short Header ('short') packets with filter_connection_ids".to_string(),
+                            });
+                        }
                     }
                 }
 

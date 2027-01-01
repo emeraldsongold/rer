@@ -327,6 +327,62 @@ pub fn extract_connection_ids(
     }
 }
 
+/// Returns the byte ranges occupied by Connection IDs in a QUIC packet header.
+///
+/// For Long Header packets, returns non-empty DCID and SCID byte ranges.
+/// For Short Header packets with `fixed_short_dcid_len = Some(len)`, returns the DCID range
+/// (`1..1+len`) when `len > 0`.
+/// For Short Header packets with `fixed_short_dcid_len = None`, returns an empty `Vec` because
+/// the DCID length is not carried on the wire.
+pub fn connection_id_byte_ranges(
+    input: &[u8],
+    fixed_short_dcid_len: Option<usize>,
+) -> Result<Vec<std::ops::Range<usize>>, QuicParseError> {
+    let Some(&first_byte) = input.first() else {
+        return Err(QuicParseError::EmptyPacket);
+    };
+
+    if (first_byte & QUIC_HEADER_FORM_BIT) != 0 {
+        let (dcid, scid, _) = parse_long_header_cids(input, first_byte)?;
+        let mut ranges = Vec::with_capacity(2);
+        if !dcid.is_empty() {
+            ranges.push(6..6 + dcid.len());
+        }
+        if !scid.is_empty() {
+            let scid_start = 6 + dcid.len() + 1;
+            ranges.push(scid_start..scid_start + scid.len());
+        }
+        Ok(ranges)
+    } else {
+        if (first_byte & QUIC_FIXED_BIT) == 0 {
+            return Err(QuicParseError::InvalidFixedBit { first_byte });
+        }
+        match fixed_short_dcid_len {
+            Some(dcid_len) => {
+                if dcid_len > QUIC_MAX_CID_LEN {
+                    return Err(QuicParseError::InvalidCidLength {
+                        kind: "fixed_short_dcid",
+                        len: dcid_len,
+                    });
+                }
+                let needed = 1 + dcid_len;
+                if input.len() < needed {
+                    return Err(QuicParseError::TruncatedHeader {
+                        expected: needed,
+                        actual: input.len(),
+                    });
+                }
+                if dcid_len > 0 {
+                    Ok(std::iter::once(1..needed).collect())
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
 fn parse_long_header_cids(
     input: &[u8],
     first_byte: u8,

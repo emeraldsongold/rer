@@ -170,7 +170,7 @@ fn test_criterion5_extension_flag_and_4_byte_extension_header_extracts_profile_a
     assert!(hdr0.extension_flag());
     assert_eq!(hdr0.extension_profile, Some(profile));
     assert_eq!(hdr0.extension_profile(), Some(profile));
-    assert_eq!(hdr0.extension_data, Some(vec![]));
+    assert_eq!(hdr0.extension_data, None);
     assert_eq!(hdr0.extension_data(), Some([].as_slice()));
     let ext0 = hdr0.header_extension.as_ref().unwrap();
     assert_eq!(ext0.profile, profile);
@@ -187,7 +187,7 @@ fn test_criterion5_extension_flag_and_4_byte_extension_header_extracts_profile_a
     assert!(hdr2.extension);
     assert_eq!(hdr2.extension_profile, Some(profile));
     assert_eq!(hdr2.extension_profile(), Some(profile));
-    assert_eq!(hdr2.extension_data, Some(ext_data.clone()));
+    assert_eq!(hdr2.extension_data, None);
     assert_eq!(hdr2.extension_data(), Some(ext_data.as_slice()));
     let ext2 = hdr2.header_extension.as_ref().unwrap();
     assert_eq!(ext2.profile, profile);
@@ -328,4 +328,90 @@ fn test_packet_payload_and_padding_parsing() {
     assert!(hdr.is_some());
     assert_eq!(evaluate_payload(&packet_bytes), RtpParseStatus::Valid);
     assert_eq!(evaluate_rtp_payload(&packet_bytes), RtpParseStatus::Valid);
+}
+
+#[test]
+fn test_rtp_extension_length_cap_and_bounds() {
+    let mut oversized = vec![
+        0x90, 96, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x12, 0x34, 0x56, 0x78,
+    ];
+    oversized.extend_from_slice(&0xBEDEu16.to_be_bytes());
+    let too_many_words = (rer::rtp::RTP_MAX_EXTENSION_WORDS + 1) as u16;
+    oversized.extend_from_slice(&too_many_words.to_be_bytes());
+
+    let err = parse_rtp_header(&oversized).expect_err("oversized extension must fail");
+    assert_eq!(
+        err,
+        RtpParseError::ExtensionTooLarge {
+            length_words: too_many_words,
+            max_words: rer::rtp::RTP_MAX_EXTENSION_WORDS,
+        }
+    );
+    assert_eq!(evaluate_payload(&oversized), RtpParseStatus::Malformed);
+}
+
+#[test]
+fn test_rtp_session_tracker_bounded_eviction() {
+    let mut session = RtpSessionSequenceTracker::with_capacity(2);
+    session.record_sequence(10, 1);
+    session.record_sequence(20, 2);
+    assert_eq!(session.len(), 2);
+
+    // Adding a 3rd SSRC evicts the oldest (10)
+    session.record_sequence(30, 3);
+    assert_eq!(session.len(), 2);
+    assert!(session.get(10).is_none());
+    assert!(session.get(20).is_some());
+    assert!(session.get(30).is_some());
+}
+
+#[test]
+fn test_rtp_encode_bounds_and_evaluate_payload_padding() {
+    // try_encode_rtp_header rejects > 15 CSRCs
+    let csrcs: Vec<u32> = (0..16).collect();
+    assert_eq!(
+        rer::rtp::try_encode_rtp_header(2, false, false, false, 96, 1, 100, 0x1111, &csrcs, None),
+        Err(RtpParseError::TooManyCsrcs)
+    );
+
+    // try_encode_rtp_header rejects non-4-byte-aligned extension data
+    assert_eq!(
+        rer::rtp::try_encode_rtp_header(
+            2,
+            false,
+            true,
+            false,
+            96,
+            1,
+            100,
+            0x1111,
+            &[],
+            Some((0xBEDE, &[1, 2, 3])),
+        ),
+        Err(RtpParseError::MisalignedExtension)
+    );
+
+    // evaluate_payload validates padding bounds
+    let bad_pad = [
+        0xA0, 96, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x12, 0x34, 0x56, 0x78, 0x01, 0x09,
+    ];
+    assert_eq!(evaluate_payload(&bad_pad), RtpParseStatus::TruncatedPadding);
+
+    // Redaction helper zeroes SSRC and CSRC identifiers
+    let mut hdr = parse_rtp_header(&encode_rtp_header(
+        2,
+        false,
+        false,
+        false,
+        96,
+        1,
+        100,
+        0xDEAD_BEEF,
+        &[0x1111_2222, 0x3333_4444],
+        None,
+    ))
+    .expect("valid header");
+    hdr.redact_identifiers();
+    assert_eq!(hdr.ssrc, 0);
+    assert_eq!(hdr.csrc_list, vec![0, 0]);
 }

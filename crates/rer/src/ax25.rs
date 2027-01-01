@@ -57,6 +57,19 @@ pub const AX25_PID_TEXNET: u8 = 0xC3;
 /// Protocol Identifier (PID) escape character for extended PID.
 pub const AX25_PID_ESCAPE: u8 = 0xFF;
 
+/// Placeholder string used when redacting AX.25 station callsigns.
+pub const AX25_REDACTED_CALLSIGN: &str = "[redacted]";
+
+/// AX.25 control field sequence numbering mode (AX.25 v2.2 §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum Ax25ControlMode {
+    /// Standard modulo-8 single-octet control field.
+    #[default]
+    Modulo8,
+    /// Extended modulo-128 two-octet control field for I and S frames (U frames remain 1 octet).
+    Modulo128,
+}
+
 /// Error encountered while parsing an AX.25 packet or address header.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ax25ParseError {
@@ -250,12 +263,25 @@ impl Ax25Address {
         }
     }
 
-    /// Parses a 7-octet AX.25 address subfield.
+    /// Redacts this address callsign in place.
+    pub fn redact(&mut self) {
+        self.callsign = AX25_REDACTED_CALLSIGN.to_string();
+    }
+
+    /// Returns a copy of this address with the callsign redacted.
+    #[must_use]
+    pub fn with_redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.redact();
+        copy
+    }
+
+    /// Parses a 7-octet AX.25 address subfield (as a destination/source address; C-bit in bit 7).
     pub fn parse(raw: &[u8]) -> Result<Self, Ax25ParseError> {
         if raw.len() < AX25_ADDR_SUBFIELD_LEN {
             return Err(Ax25ParseError::TruncatedPacket);
         }
-        let (addr, _) = parse_address_subfield(&raw[..AX25_ADDR_SUBFIELD_LEN])?;
+        let (addr, _) = parse_address_subfield(&raw[..AX25_ADDR_SUBFIELD_LEN], false)?;
         Ok(addr)
     }
 
@@ -339,8 +365,20 @@ pub struct Ax25Frame {
     pub destination_ssid: u8,
     /// Source SSID (0–15).
     pub source_ssid: u8,
-    /// Raw control field byte.
+    /// Raw control field byte (first octet).
     pub control: u8,
+    /// Second control field octet for modulo-128 I and S frames (AX.25 v2.2 §4.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_ext: Option<u8>,
+    /// Control field sequence numbering mode used when parsing this frame.
+    #[serde(default)]
+    pub control_mode: Ax25ControlMode,
+    /// Send sequence number N(S) for Information (I) frames (0..=7 mod-8, 0..=127 mod-128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_seq: Option<u8>,
+    /// Receive sequence number N(R) for I and S frames (0..=7 mod-8, 0..=127 mod-128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recv_seq: Option<u8>,
     /// Poll/Final bit extracted from control field.
     pub poll_final: bool,
     /// Classified frame type.
@@ -440,6 +478,27 @@ impl Ax25Frame {
         self.pid
     }
 
+    /// Redacts destination, source, and repeater callsigns in place.
+    pub fn redact_addresses(&mut self) {
+        self.destination.redact();
+        self.source.redact();
+        for digi in &mut self.digipeaters {
+            digi.redact();
+        }
+        for rep in &mut self.repeaters {
+            rep.redact();
+        }
+        self.destination_callsign = AX25_REDACTED_CALLSIGN.to_string();
+        self.source_callsign = AX25_REDACTED_CALLSIGN.to_string();
+    }
+
+    /// Returns a copy of this frame with all address callsigns redacted.
+    #[must_use]
+    pub fn with_redacted_addresses(mut self) -> Self {
+        self.redact_addresses();
+        self
+    }
+
     /// Parses an AX.25 frame from a byte slice.
     pub fn parse(input: &[u8]) -> Result<Self, Ax25ParseError> {
         parse_ax25_frame(input)
@@ -464,9 +523,16 @@ pub type Ax25Packet = Ax25Frame;
 
 /// Parses a single 7-octet AX.25 address subfield.
 ///
+/// Per AX.25 v2.0/v2.2 §3.12, bit 7 of the SSID octet is the C-bit (Command/Response)
+/// on destination and source addresses (`is_repeater == false`), and the H-bit
+/// (Has-been-repeated) on digipeater/repeater addresses (`is_repeater == true`).
+///
 /// Returns `(Ax25Address, is_last_address)` where `is_last_address` indicates
 /// whether bit 0 of the SSID octet was set (signaling the end of the address field).
-fn parse_address_subfield(raw: &[u8]) -> Result<(Ax25Address, bool), Ax25ParseError> {
+fn parse_address_subfield(
+    raw: &[u8],
+    is_repeater: bool,
+) -> Result<(Ax25Address, bool), Ax25ParseError> {
     if raw.len() < AX25_ADDR_SUBFIELD_LEN {
         return Err(Ax25ParseError::TruncatedPacket);
     }
@@ -503,8 +569,12 @@ fn parse_address_subfield(raw: &[u8]) -> Result<(Ax25Address, bool), Ax25ParseEr
     let ssid_byte = raw[6];
     let ssid = (ssid_byte >> 1) & 0x0F;
     let is_last = (ssid_byte & 0x01) == 0x01;
-    let repeated = (ssid_byte & 0x80) != 0;
-    let c_bit = (ssid_byte & 0x80) != 0;
+    let bit7 = (ssid_byte & 0x80) != 0;
+    let (repeated, c_bit) = if is_repeater {
+        (bit7, false)
+    } else {
+        (false, bit7)
+    };
 
     let addr = Ax25Address {
         callsign,
@@ -517,12 +587,12 @@ fn parse_address_subfield(raw: &[u8]) -> Result<(Ax25Address, bool), Ax25ParseEr
     Ok((addr, is_last))
 }
 
-/// Parses a 7-octet AX.25 address subfield.
+/// Parses a 7-octet AX.25 address subfield (as a destination/source address; C-bit in bit 7).
 pub fn parse_address(input: &[u8]) -> Result<Ax25Address, Ax25ParseError> {
     if input.len() < AX25_ADDR_SUBFIELD_LEN {
         return Err(Ax25ParseError::TruncatedPacket);
     }
-    let (addr, _) = parse_address_subfield(&input[..AX25_ADDR_SUBFIELD_LEN])?;
+    let (addr, _) = parse_address_subfield(&input[..AX25_ADDR_SUBFIELD_LEN], false)?;
     Ok(addr)
 }
 
@@ -537,14 +607,14 @@ pub fn parse_address_field(input: &[u8]) -> Result<Ax25AddressField, Ax25ParseEr
         return Err(Ax25ParseError::TruncatedPacket);
     }
 
-    let (destination, dest_last) = parse_address_subfield(&input[0..7])?;
+    let (destination, dest_last) = parse_address_subfield(&input[0..7], false)?;
     if dest_last {
         return Err(Ax25ParseError::InvalidAddress(
             "destination address extension bit is set (missing source address)".to_string(),
         ));
     }
 
-    let (source, mut last_seen) = parse_address_subfield(&input[7..14])?;
+    let (source, mut last_seen) = parse_address_subfield(&input[7..14], false)?;
     let mut digipeaters = Vec::new();
     let mut offset = 14;
 
@@ -556,7 +626,7 @@ pub fn parse_address_field(input: &[u8]) -> Result<Ax25AddressField, Ax25ParseEr
             return Err(Ax25ParseError::TooManyDigipeaters);
         }
         let (digi, is_last) =
-            parse_address_subfield(&input[offset..offset + AX25_ADDR_SUBFIELD_LEN])?;
+            parse_address_subfield(&input[offset..offset + AX25_ADDR_SUBFIELD_LEN], true)?;
         digipeaters.push(digi);
         last_seen = is_last;
         offset += AX25_ADDR_SUBFIELD_LEN;
@@ -572,7 +642,7 @@ pub fn parse_address_field(input: &[u8]) -> Result<Ax25AddressField, Ax25ParseEr
     })
 }
 
-/// Parses an AX.25 frame header and content from a byte slice.
+/// Parses an AX.25 frame header and content using the standard modulo-8 control field mode.
 ///
 /// # Requirements (SPEC §5, §8, §14)
 ///
@@ -585,6 +655,17 @@ pub fn parse_address_field(input: &[u8]) -> Result<Ax25AddressField, Ax25ParseEr
 /// - Buffers shorter than 15 octets return [`Ax25ParseError::TruncatedPacket`].
 /// - Address fields containing non-alphanumeric characters return a parse error without panicking.
 pub fn parse_ax25_frame(input: &[u8]) -> Result<Ax25Frame, Ax25ParseError> {
+    parse_ax25_frame_with_mode(input, Ax25ControlMode::Modulo8)
+}
+
+/// Parses an AX.25 frame header and content using the specified [`Ax25ControlMode`].
+///
+/// In [`Ax25ControlMode::Modulo128`], Information (I) and Supervisory (S) frames use a
+/// 2-octet control field (AX.25 v2.2 §4.2), while Unnumbered (U/UI) frames remain 1 octet.
+pub fn parse_ax25_frame_with_mode(
+    input: &[u8],
+    mode: Ax25ControlMode,
+) -> Result<Ax25Frame, Ax25ParseError> {
     if input.len() < AX25_MIN_FRAME_LEN {
         return Err(Ax25ParseError::TruncatedPacket);
     }
@@ -597,7 +678,10 @@ pub fn parse_ax25_frame(input: &[u8]) -> Result<Ax25Frame, Ax25ParseError> {
     }
 
     let control = input[offset];
-    let poll_final = (control & 0x10) != 0;
+    let mut control_ext = None;
+    let mut send_seq = None;
+    let mut recv_seq = None;
+    let mut poll_final = (control & 0x10) != 0;
 
     let (frame_type, pid, payload_offset) = if control == AX25_CTRL_UI || control == AX25_CTRL_UI_PF
     {
@@ -610,14 +694,48 @@ pub fn parse_ax25_frame(input: &[u8]) -> Result<Ax25Frame, Ax25ParseError> {
         }
     } else if (control & 0x01) == 0 {
         let ft = Ax25FrameType::Information;
-        if input.len() > offset + 1 {
-            let pid_byte = input[offset + 1];
-            (ft, Some(pid_byte), offset + 2)
+        let ctrl_end = match mode {
+            Ax25ControlMode::Modulo8 => {
+                send_seq = Some((control >> 1) & 0x07);
+                recv_seq = Some((control >> 5) & 0x07);
+                offset + 1
+            }
+            Ax25ControlMode::Modulo128 => {
+                if input.len() < offset + 2 {
+                    return Err(Ax25ParseError::TruncatedPacket);
+                }
+                let ctrl2 = input[offset + 1];
+                control_ext = Some(ctrl2);
+                send_seq = Some((control >> 1) & 0x7F);
+                recv_seq = Some((ctrl2 >> 1) & 0x7F);
+                poll_final = (ctrl2 & 0x01) != 0;
+                offset + 2
+            }
+        };
+        if input.len() > ctrl_end {
+            let pid_byte = input[ctrl_end];
+            (ft, Some(pid_byte), ctrl_end + 1)
         } else {
-            (ft, None, offset + 1)
+            (ft, None, ctrl_end)
         }
     } else if (control & 0x03) == 0x01 {
-        (Ax25FrameType::Supervisory, None, offset + 1)
+        let ctrl_end = match mode {
+            Ax25ControlMode::Modulo8 => {
+                recv_seq = Some((control >> 5) & 0x07);
+                offset + 1
+            }
+            Ax25ControlMode::Modulo128 => {
+                if input.len() < offset + 2 {
+                    return Err(Ax25ParseError::TruncatedPacket);
+                }
+                let ctrl2 = input[offset + 1];
+                control_ext = Some(ctrl2);
+                recv_seq = Some((ctrl2 >> 1) & 0x7F);
+                poll_final = (ctrl2 & 0x01) != 0;
+                offset + 2
+            }
+        };
+        (Ax25FrameType::Supervisory, None, ctrl_end)
     } else if (control & 0x03) == 0x03 {
         (Ax25FrameType::Unnumbered, None, offset + 1)
     } else {
@@ -646,6 +764,10 @@ pub fn parse_ax25_frame(input: &[u8]) -> Result<Ax25Frame, Ax25ParseError> {
         destination_ssid: dest_ssid,
         source_ssid: src_ssid,
         control,
+        control_ext,
+        control_mode: mode,
+        send_seq,
+        recv_seq,
         poll_final,
         frame_type,
         pid,
@@ -729,6 +851,27 @@ pub fn encode_ax25_frame(
     pid: Option<u8>,
     payload: &[u8],
 ) -> Result<Vec<u8>, Ax25ParseError> {
+    encode_ax25_frame_with_mode(
+        destination,
+        source,
+        digipeaters,
+        control,
+        None,
+        pid,
+        payload,
+    )
+}
+
+/// Encodes an AX.25 frame into raw wire bytes with an optional second control octet (modulo-128).
+pub fn encode_ax25_frame_with_mode(
+    destination: &Ax25Address,
+    source: &Ax25Address,
+    digipeaters: &[Ax25Address],
+    control: u8,
+    control_ext: Option<u8>,
+    pid: Option<u8>,
+    payload: &[u8],
+) -> Result<Vec<u8>, Ax25ParseError> {
     if digipeaters.len() > AX25_MAX_DIGIPEATERS {
         return Err(Ax25ParseError::TooManyDigipeaters);
     }
@@ -736,13 +879,18 @@ pub fn encode_ax25_frame(
     let dest_bytes = encode_address(
         &destination.callsign,
         destination.ssid,
-        destination.repeated,
+        destination.c_bit || destination.repeated,
         false,
     )?;
     buf.extend_from_slice(&dest_bytes);
 
     let src_last = digipeaters.is_empty();
-    let src_bytes = encode_address(&source.callsign, source.ssid, source.repeated, src_last)?;
+    let src_bytes = encode_address(
+        &source.callsign,
+        source.ssid,
+        source.c_bit || source.repeated,
+        src_last,
+    )?;
     buf.extend_from_slice(&src_bytes);
 
     for (i, digi) in digipeaters.iter().enumerate() {
@@ -752,6 +900,9 @@ pub fn encode_ax25_frame(
     }
 
     buf.push(control);
+    if let Some(ext) = control_ext {
+        buf.push(ext);
+    }
     if let Some(pid_byte) = pid {
         buf.push(pid_byte);
     }

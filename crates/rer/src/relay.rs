@@ -42,7 +42,10 @@ use crate::mqtt::{
     parse_mqtt_fixed_header, parse_mqtt_fixed_header_relaxed, MqttFixedHeader, MqttPacketType,
     MqttParseError, MqttParseStatus,
 };
-use crate::quic::{parse_quic_header, QuicMetadata, QuicPacketType, QuicParseStatus};
+use crate::quic::{
+    connection_id_byte_ranges, parse_quic_header, QuicHeaderForm, QuicMetadata, QuicPacketType,
+    QuicParseStatus,
+};
 use crate::rtp::{evaluate_rtp_header, RtpHeader, RtpParseStatus, RtpSequenceTracker};
 use crate::srt::{evaluate_srt_header, SrtParseStatus};
 
@@ -3056,6 +3059,59 @@ fn quic_cid_matches_allowlist(dcid: Option<&str>, allowlist: &[String]) -> bool 
     })
 }
 
+fn redact_quic_previews(
+    payload: &[u8],
+    quic_cfg: &QuicConfig,
+    hex_prev: Option<String>,
+    ascii_prev: Option<String>,
+) -> (Option<String>, Option<String>) {
+    if !quic_cfg.enabled || !quic_cfg.redact_connection_ids {
+        return (hex_prev, ascii_prev);
+    }
+    if hex_prev.is_none() && ascii_prev.is_none() {
+        return (None, None);
+    }
+    let Ok(ranges) = connection_id_byte_ranges(payload, quic_cfg.fixed_short_dcid_len) else {
+        // Cannot safely locate CID bytes in malformed/truncated header; suppress previews.
+        return (None, None);
+    };
+    let is_short_without_len = quic_cfg.fixed_short_dcid_len.is_none()
+        && payload
+            .first()
+            .is_some_and(|&b| (b & crate::quic::QUIC_HEADER_FORM_BIT) == 0);
+    if is_short_without_len {
+        // Short Header DCID length is unknown on the wire; suppress previews to avoid leaking CID bytes.
+        return (None, None);
+    }
+
+    let mask_hex = hex_prev.map(|hex| {
+        let byte_count = hex.len() / 2;
+        let mut out = String::with_capacity(hex.len());
+        for i in 0..byte_count {
+            if ranges.iter().any(|r| r.contains(&i)) {
+                out.push_str("**");
+            } else {
+                out.push_str(&hex[i * 2..i * 2 + 2]);
+            }
+        }
+        out
+    });
+    let mask_ascii = ascii_prev.map(|ascii| {
+        ascii
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| {
+                if ranges.iter().any(|r| r.contains(&i)) {
+                    '*'
+                } else {
+                    ch
+                }
+            })
+            .collect()
+    });
+    (mask_hex, mask_ascii)
+}
+
 fn process_quic_ingress(payload: &[u8], ctx: &QuicIngressContext<'_>) -> Option<ExtractedQuic> {
     let QuicIngressContext {
         quic_cfg,
@@ -3079,7 +3135,14 @@ fn process_quic_ingress(payload: &[u8], ctx: &QuicIngressContext<'_>) -> Option<
             let mut drop_reason: Option<String> = None;
 
             if let Some(ref allowlist) = quic_cfg.filter_connection_ids {
-                if !quic_cid_matches_allowlist(metadata.destination_cid.as_deref(), allowlist) {
+                // Short Header (1-RTT) packets do not carry a length-prefixed DCID on the wire.
+                // When fixed_short_dcid_len is not configured, metadata.destination_cid is None;
+                // allow those valid 1-RTT packets through rather than silently dropping them.
+                let skip_short_without_dcid = metadata.header_form == QuicHeaderForm::Short
+                    && metadata.destination_cid.is_none();
+                if !skip_short_without_dcid
+                    && !quic_cid_matches_allowlist(metadata.destination_cid.as_deref(), allowlist)
+                {
                     drop_reason = Some(
                         "QUIC packet dropped by connection ID filter: destination CID not in allowlist"
                             .to_string(),
@@ -3089,11 +3152,15 @@ fn process_quic_ingress(payload: &[u8], ctx: &QuicIngressContext<'_>) -> Option<
 
             if drop_reason.is_none() {
                 if let Some(ref versions) = quic_cfg.filter_versions {
-                    if !metadata.version.is_some_and(|v| versions.contains(&v)) {
-                        drop_reason = Some(
-                            "QUIC packet dropped by version filter: version not in allowlist"
-                                .to_string(),
-                        );
+                    // Short Header (1-RTT) packets have no version field (RFC 9000 §17.3);
+                    // only apply filter_versions when a version field is present.
+                    if let Some(version) = metadata.version {
+                        if !versions.contains(&version) {
+                            drop_reason = Some(
+                                "QUIC packet dropped by version filter: version not in allowlist"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
             }
@@ -3673,6 +3740,15 @@ impl StreamRunner {
                                         let (hex, ascii) = tracker.format_previews(payload_slice);
                                         (None, hex, ascii)
                                     }
+                                };
+                                let (hex_prev, ascii_prev) = match recv_quic_config.as_ref() {
+                                    Some(quic_cfg) => redact_quic_previews(
+                                        payload_slice,
+                                        quic_cfg,
+                                        hex_prev,
+                                        ascii_prev,
+                                    ),
+                                    None => (hex_prev, ascii_prev),
                                 };
 
                                 let extracted_seq = ccsds_info

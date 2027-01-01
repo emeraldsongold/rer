@@ -1,13 +1,14 @@
 //! Integration tests for in-tree AX.25 packet header parser (SPEC §14, §5, §8, Task RER-F-061).
 
 use rer::ax25::{
-    encode_address, encode_ax25_frame, parse_address, parse_address_field, parse_ax25_address,
-    parse_ax25_frame, parse_ax25_header, parse_ax25_packet, parse_frame, parse_header,
-    parse_packet, Ax25Address, Ax25AddressField, Ax25Frame, Ax25FrameType, Ax25Header, Ax25Packet,
+    encode_address, encode_ax25_frame, encode_ax25_frame_with_mode, parse_address,
+    parse_address_field, parse_ax25_address, parse_ax25_frame, parse_ax25_frame_with_mode,
+    parse_ax25_header, parse_ax25_packet, parse_frame, parse_header, parse_packet, Ax25Address,
+    Ax25AddressField, Ax25ControlMode, Ax25Frame, Ax25FrameType, Ax25Header, Ax25Packet,
     Ax25ParseError, FrameType, AX25_ADDR_SUBFIELD_LEN, AX25_CTRL_UI, AX25_CTRL_UI_PF,
     AX25_MAX_DIGIPEATERS, AX25_MIN_FRAME_LEN, AX25_PID_ARP, AX25_PID_ESCAPE, AX25_PID_FLEXNET,
     AX25_PID_ISO_8473, AX25_PID_NETROM, AX25_PID_NO_LAYER_3, AX25_PID_TCP_IP, AX25_PID_TEXNET,
-    AX25_STANDARD_ADDR_LEN,
+    AX25_REDACTED_CALLSIGN, AX25_STANDARD_ADDR_LEN,
 };
 
 #[test]
@@ -328,4 +329,142 @@ fn test_type_aliases_and_api_surface() {
     let addr_field: Ax25AddressField = parse_address_field(&bytes).expect("parse_address_field");
     assert_eq!(addr_field.destination.callsign, "CQ");
     assert_eq!(addr_field.source.callsign, "W1AW");
+}
+
+#[test]
+fn test_ax25_mod128_i_and_s_frames_and_u_frame() {
+    let dest = Ax25Address::new("APRS", 0);
+    let src = Ax25Address::new("N0CALL", 1);
+
+    // Modulo-128 I-frame: ctrl0 = (N(S) << 1) | 0, ctrl1 = (N(R) << 1) | P/F
+    let ns = 42u8;
+    let nr = 99u8;
+    let ctrl0 = ns << 1;
+    let ctrl1 = (nr << 1) | 0x01; // P/F = 1
+    let raw_i = encode_ax25_frame_with_mode(
+        &dest,
+        &src,
+        &[],
+        ctrl0,
+        Some(ctrl1),
+        Some(AX25_PID_NO_LAYER_3),
+        b"mod128-payload",
+    )
+    .expect("encode mod-128 I frame");
+    let parsed_i =
+        parse_ax25_frame_with_mode(&raw_i, Ax25ControlMode::Modulo128).expect("parse mod-128 I");
+    assert_eq!(parsed_i.frame_type, Ax25FrameType::Information);
+    assert_eq!(parsed_i.control_mode, Ax25ControlMode::Modulo128);
+    assert_eq!(parsed_i.control, ctrl0);
+    assert_eq!(parsed_i.control_ext, Some(ctrl1));
+    assert_eq!(parsed_i.send_seq, Some(ns));
+    assert_eq!(parsed_i.recv_seq, Some(nr));
+    assert!(parsed_i.poll_final);
+    assert_eq!(parsed_i.pid, Some(AX25_PID_NO_LAYER_3));
+    assert_eq!(parsed_i.payload, b"mod128-payload");
+
+    // Truncated 1-octet mod-128 I-frame must error
+    let trunc_i = encode_ax25_frame(&dest, &src, &[], ctrl0, None, &[]).expect("encode trunc");
+    assert_eq!(
+        parse_ax25_frame_with_mode(&trunc_i, Ax25ControlMode::Modulo128),
+        Err(Ax25ParseError::TruncatedPacket)
+    );
+
+    // Modulo-128 S-frame (RR): ctrl0 = 0x01, ctrl1 = (N(R) << 1) | P/F
+    let s_ctrl1 = 17u8 << 1;
+    let raw_s = encode_ax25_frame_with_mode(&dest, &src, &[], 0x01, Some(s_ctrl1), None, &[])
+        .expect("encode mod-128 S frame");
+    let parsed_s =
+        parse_ax25_frame_with_mode(&raw_s, Ax25ControlMode::Modulo128).expect("parse mod-128 S");
+    assert_eq!(parsed_s.frame_type, Ax25FrameType::Supervisory);
+    assert_eq!(parsed_s.control_ext, Some(s_ctrl1));
+    assert_eq!(parsed_s.recv_seq, Some(17));
+    assert!(!parsed_s.poll_final);
+    assert_eq!(parsed_s.pid, None);
+
+    // UI frame remains 1-octet even in Modulo128 mode
+    let raw_ui = encode_ax25_frame(
+        &dest,
+        &src,
+        &[],
+        AX25_CTRL_UI,
+        Some(AX25_PID_NO_LAYER_3),
+        b"ui",
+    )
+    .expect("encode UI");
+    let parsed_ui =
+        parse_ax25_frame_with_mode(&raw_ui, Ax25ControlMode::Modulo128).expect("parse mod-128 UI");
+    assert_eq!(parsed_ui.frame_type, Ax25FrameType::UnnumberedInformation);
+    assert_eq!(parsed_ui.control_ext, None);
+    assert_eq!(parsed_ui.pid, Some(AX25_PID_NO_LAYER_3));
+    assert_eq!(parsed_ui.payload, b"ui");
+}
+
+#[test]
+fn test_ax25_c_bit_vs_h_bit_distinction() {
+    let mut dest = Ax25Address::new("APRS", 0);
+    dest.c_bit = true; // Command frame: dest C=1, src C=0
+    let src = Ax25Address::new("N0CALL", 1);
+    let mut digi = Ax25Address::new("WIDE1", 1);
+    digi.repeated = true; // Repeated by digipeater: H=1
+
+    let raw =
+        encode_ax25_frame(&dest, &src, &[digi], AX25_CTRL_UI, None, &[]).expect("encode frame");
+    let parsed = parse_ax25_frame(&raw).expect("parse frame");
+
+    // Destination/source: bit 7 is C-bit, NOT H-bit
+    assert!(parsed.destination.c_bit);
+    assert!(!parsed.destination.repeated);
+    assert!(!parsed.source.c_bit);
+    assert!(!parsed.source.repeated);
+
+    // Digipeater: bit 7 is H-bit, NOT C-bit
+    assert!(parsed.digipeaters[0].repeated);
+    assert!(!parsed.digipeaters[0].c_bit);
+}
+
+#[test]
+fn test_ax25_and_srt_metadata_redaction_helpers() {
+    let dest = Ax25Address::new("APRS", 0);
+    let src = Ax25Address::new("N0CALL", 1);
+    let digi = Ax25Address::new("WIDE1", 1);
+    let raw = encode_ax25_frame(&dest, &src, &[digi], AX25_CTRL_UI, Some(0xF0), b"hi")
+        .expect("encode frame");
+    let redacted = parse_ax25_frame(&raw)
+        .expect("parse")
+        .with_redacted_addresses();
+    assert_eq!(redacted.destination_callsign, AX25_REDACTED_CALLSIGN);
+    assert_eq!(redacted.source_callsign, AX25_REDACTED_CALLSIGN);
+    assert_eq!(redacted.digipeaters[0].callsign, AX25_REDACTED_CALLSIGN);
+    assert_eq!(redacted.repeaters[0].callsign, AX25_REDACTED_CALLSIGN);
+
+    let hs = rer::srt::SrtHandshake {
+        version: 5,
+        protocol_version: 5,
+        encryption_field: 0,
+        extension_field: 0,
+        initial_sequence_number: 1,
+        initial_packet_sequence_number: 1,
+        mtu: 1500,
+        mtu_size: 1500,
+        max_flow_window_size: 8192,
+        flow_window_size: 8192,
+        handshake_type: 1,
+        handshake_kind: rer::srt::SrtHandshakeType::Induction,
+        srt_socket_id: 0x1234_5678,
+        source_socket_id: 0x1234_5678,
+        syn_cookie: 0xCAFE_BABE,
+        peer_ip: [10u8; 16],
+        peer_ip_address: [10u8; 16],
+        stream_id: Some("secret-stream".to_string()),
+    };
+    let hs_redacted = hs.with_redacted_metadata();
+    assert_eq!(hs_redacted.srt_socket_id, 0);
+    assert_eq!(hs_redacted.source_socket_id, 0);
+    assert_eq!(hs_redacted.syn_cookie, 0);
+    assert_eq!(hs_redacted.peer_ip, [0u8; 16]);
+    assert_eq!(
+        hs_redacted.stream_id.as_deref(),
+        Some(rer::srt::SRT_REDACTED_STREAM_ID)
+    );
 }
