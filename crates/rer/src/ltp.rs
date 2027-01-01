@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 /// Standard LTP protocol version (0 for RFC 5326).
 pub const LTP_VERSION_0: u8 = 0;
 
+/// Maximum number of reception claims accepted in a single LTP Report Segment.
+pub const MAX_RECEPTION_CLAIMS: usize = 4096;
+
 /// LTP Segment Type representation as defined in RFC 5326 §3.1.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -1182,7 +1185,27 @@ fn parse_segment_internal(
         let (claim_cnt, sdnv_len) = decode_sdnv(&data[cursor..])?;
         cursor += sdnv_len;
 
-        for _ in 0..claim_cnt {
+        if claim_cnt > MAX_RECEPTION_CLAIMS as u64 {
+            return Err(LtpParseError::Malformed(format!(
+                "reception claim count {claim_cnt} exceeds maximum limit of {MAX_RECEPTION_CLAIMS}"
+            )));
+        }
+        let claim_cnt_usize = usize::try_from(claim_cnt).map_err(|_| {
+            LtpParseError::Malformed("reception claim count exceeds platform usize".into())
+        })?;
+        let min_required_bytes = claim_cnt_usize.checked_mul(2).ok_or_else(|| {
+            LtpParseError::Malformed("reception claim count overflows byte length".into())
+        })?;
+        let remaining = data.len().saturating_sub(cursor);
+        if min_required_bytes > remaining {
+            return Err(LtpParseError::Truncated {
+                expected: cursor.saturating_add(min_required_bytes),
+                actual: data.len(),
+            });
+        }
+        reception_claims.reserve(claim_cnt_usize);
+
+        for _ in 0..claim_cnt_usize {
             if cursor >= data.len() {
                 return Err(LtpParseError::Truncated {
                     expected: cursor + 1,
@@ -1274,7 +1297,11 @@ fn parse_segment_internal(
         let tag = data[cursor];
         cursor += 1;
 
-        let (ext_len, sdnv_len) = decode_sdnv(&data[cursor..])?;
+        let (ext_len, sdnv_len) = match decode_sdnv(&data[cursor..]) {
+            Ok(res) => res,
+            Err(LtpParseError::Truncated { .. }) if !require_full_payload => break,
+            Err(err) => return Err(err),
+        };
         cursor += sdnv_len;
 
         let ext_len_usize = usize::try_from(ext_len).map_err(|_| {
@@ -1611,5 +1638,206 @@ mod tests {
         let short_ext = vec![0x00, 0x01, 0x01, 0xF0]; // declares 15 header extensions, 0 bytes follow
         let err = parse_segment(&short_ext).expect_err("truncated extensions must fail");
         assert!(matches!(err, LtpParseError::Truncated { .. }));
+    }
+
+    #[test]
+    fn test_report_segment_round_trip_and_claim_bounds() {
+        let report = LtpSegmentHeader {
+            version: 0,
+            segment_type: SegmentType::Report,
+            session_originator_engine_id: 7,
+            session_originator: 7,
+            session_number: 42,
+            header_extensions_count: 0,
+            trailer_extensions_count: 0,
+            header_extensions: Vec::new(),
+            trailer_extensions: Vec::new(),
+            client_service_id: None,
+            offset: None,
+            length: None,
+            checkpoint_serial_number: Some(11),
+            checkpoint_serial: Some(11),
+            report_serial_number: Some(22),
+            report_serial: Some(22),
+            report_upper_bound: Some(1024),
+            report_lower_bound: Some(0),
+            reception_claims: vec![
+                ReceptionClaim {
+                    offset: 0,
+                    length: 512,
+                },
+                ReceptionClaim {
+                    offset: 600,
+                    length: 424,
+                },
+            ],
+            cancel_reason_code: None,
+            header_length: 0,
+            client_data: Vec::new(),
+        };
+
+        let bytes = report.to_bytes();
+        let parsed = parse_segment(&bytes).expect("valid report segment must parse");
+        assert!(parsed.is_report());
+        assert_eq!(parsed.report_serial_number, Some(22));
+        assert_eq!(parsed.checkpoint_serial_number, Some(11));
+        assert_eq!(parsed.report_upper_bound, Some(1024));
+        assert_eq!(parsed.report_lower_bound, Some(0));
+        assert_eq!(parsed.reception_claims, report.reception_claims);
+
+        // claim_cnt = u64::MAX must return Malformed without looping/allocating
+        let mut max_claims = vec![0x08, 0x01, 0x01, 0x00, 0x01, 0x01, 0x0A, 0x00];
+        max_claims.extend_from_slice(&encode_sdnv(u64::MAX));
+        let err = parse_segment(&max_claims).expect_err("u64::MAX claim_cnt must error");
+        assert!(matches!(err, LtpParseError::Malformed(_)));
+
+        // claim_cnt > MAX_RECEPTION_CLAIMS must return Malformed
+        let mut over_cap = vec![0x08, 0x01, 0x01, 0x00, 0x01, 0x01, 0x0A, 0x00];
+        over_cap.extend_from_slice(&encode_sdnv((MAX_RECEPTION_CLAIMS as u64) + 1));
+        let err = parse_segment(&over_cap).expect_err("claim_cnt over cap must error");
+        assert!(matches!(err, LtpParseError::Malformed(_)));
+
+        // claim_cnt larger than remaining bytes / 2 must return Truncated
+        let mut short_claims = vec![0x08, 0x01, 0x01, 0x00, 0x01, 0x01, 0x0A, 0x00];
+        short_claims.extend_from_slice(&encode_sdnv(5)); // needs >= 10 bytes
+        short_claims.extend_from_slice(&[0x00, 0x01]); // only 2 bytes left
+        let err = parse_segment(&short_claims).expect_err("insufficient claim bytes must error");
+        assert!(err.is_truncated());
+    }
+
+    #[test]
+    fn test_report_ack_and_cancel_segments_round_trip() {
+        // ReportAck (type 9)
+        let rack = LtpSegmentHeader {
+            version: 0,
+            segment_type: SegmentType::ReportAck,
+            session_originator_engine_id: 9,
+            session_originator: 9,
+            session_number: 100,
+            header_extensions_count: 0,
+            trailer_extensions_count: 0,
+            header_extensions: Vec::new(),
+            trailer_extensions: Vec::new(),
+            client_service_id: None,
+            offset: None,
+            length: None,
+            checkpoint_serial_number: None,
+            checkpoint_serial: None,
+            report_serial_number: Some(777),
+            report_serial: Some(777),
+            report_upper_bound: None,
+            report_lower_bound: None,
+            reception_claims: Vec::new(),
+            cancel_reason_code: None,
+            header_length: 0,
+            client_data: Vec::new(),
+        };
+        let rack_bytes = rack.to_bytes();
+        let parsed_rack = parse_segment(&rack_bytes).expect("valid report ack must parse");
+        assert!(parsed_rack.is_report_ack());
+        assert_eq!(parsed_rack.report_serial_number, Some(777));
+
+        // Cancel segments (types 12 and 14) with reason code
+        for (seg_type, reason) in [
+            (SegmentType::CancelFromSender, 0x03),
+            (SegmentType::CancelFromReceiver, 0x05),
+        ] {
+            let cancel = LtpSegmentHeader {
+                segment_type: seg_type,
+                report_serial_number: None,
+                report_serial: None,
+                cancel_reason_code: Some(reason),
+                ..rack.clone()
+            };
+            let bytes = cancel.to_bytes();
+            let parsed = parse_segment(&bytes).expect("valid cancel segment must parse");
+            assert!(parsed.is_cancel());
+            assert_eq!(parsed.segment_type, seg_type);
+            assert_eq!(parsed.cancel_reason_code, Some(reason));
+        }
+
+        // Truncated cancel segment (missing reason code)
+        let truncated_cancel = vec![0x0C, 0x01, 0x01, 0x00];
+        assert!(parse_segment(&truncated_cancel).unwrap_err().is_truncated());
+
+        // Cancel-ack segments (types 13 and 15)
+        for seg_type in [
+            SegmentType::CancelAckToSender,
+            SegmentType::CancelAckToReceiver,
+        ] {
+            let cancel_ack = LtpSegmentHeader {
+                segment_type: seg_type,
+                report_serial_number: None,
+                report_serial: None,
+                cancel_reason_code: None,
+                ..rack.clone()
+            };
+            let bytes = cancel_ack.to_bytes();
+            let parsed = parse_segment(&bytes).expect("valid cancel ack must parse");
+            assert!(parsed.is_cancel_ack());
+            assert_eq!(parsed.segment_type, seg_type);
+        }
+    }
+
+    #[test]
+    fn test_parse_segment_header_truncated_trailer_handling() {
+        // Data segment declaring 1 trailer extension, with only header + partial payload (no trailer)
+        let no_trailer = vec![0x00, 0x01, 0x01, 0x01, 0x01, 0x00, 0x05, b'h', b'i'];
+        let hdr =
+            parse_segment_header(&no_trailer).expect("header parse must tolerate missing trailer");
+        assert_eq!(hdr.trailer_extensions_count, 1);
+        assert!(hdr.trailer_extensions.is_empty());
+        assert!(parse_segment(&no_trailer).unwrap_err().is_truncated());
+
+        // Trailer extension tag present, but length SDNV is missing
+        let tag_only = vec![0x00, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x07];
+        let hdr_tag =
+            parse_segment_header(&tag_only).expect("header parse must tolerate tag-only trailer");
+        assert!(hdr_tag.trailer_extensions.is_empty());
+        assert!(parse_segment(&tag_only).unwrap_err().is_truncated());
+
+        // Trailer extension tag present, length SDNV truncated mid-encoding
+        let trunc_len = vec![0x00, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x07, 0x81];
+        let hdr_len = parse_segment_header(&trunc_len)
+            .expect("header parse must tolerate truncated trailer length SDNV");
+        assert!(hdr_len.trailer_extensions.is_empty());
+        assert!(parse_segment(&trunc_len).unwrap_err().is_truncated());
+
+        // Trailer extension tag + length present, value truncated
+        let trunc_val = vec![
+            0x00, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x07, 0x04, 0xAA, 0xBB,
+        ];
+        let hdr_val = parse_segment_header(&trunc_val)
+            .expect("header parse must tolerate truncated trailer value");
+        assert!(hdr_val.trailer_extensions.is_empty());
+        assert!(parse_segment(&trunc_val).unwrap_err().is_truncated());
+    }
+
+    #[test]
+    fn test_sdnv_round_trip_edge_cases() {
+        for val in [
+            0u64,
+            1,
+            0x7F,
+            0x80,
+            0x3FFF,
+            0x4000,
+            u32::MAX as u64,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let encoded = encode_sdnv(val);
+            let (decoded, consumed) = decode_sdnv(&encoded).expect("SDNV round-trip must succeed");
+            assert_eq!(decoded, val);
+            assert_eq!(consumed, encoded.len());
+        }
+
+        // Value 1 << 64 overflows u64
+        let overflow = [0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
+        assert_eq!(decode_sdnv(&overflow), Err(LtpParseError::SdnvOverflow));
+
+        // 10 bytes with continuation bit still set overflows u64
+        let too_long = [0x81, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(decode_sdnv(&too_long), Err(LtpParseError::SdnvOverflow));
     }
 }

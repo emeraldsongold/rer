@@ -306,11 +306,10 @@ impl ApidSequenceTracker {
             };
         }
 
-        self.remember_seen(seq);
-
         if seq > last {
             let dist_forward = seq_u - last_u;
             if dist_forward < half_modulus {
+                self.remember_seen(seq);
                 self.last_sequence = Some(seq);
                 if seq > self.highest_sequence.unwrap_or(0) {
                     self.highest_sequence = Some(seq);
@@ -342,6 +341,7 @@ impl ApidSequenceTracker {
             let dist_rollover = (seq_u + modulus) - last_u;
 
             if dist_rollover < half_modulus {
+                self.remember_seen(seq);
                 self.rollover_count += 1;
                 self.last_sequence = Some(seq);
                 self.highest_sequence = Some(seq);
@@ -422,11 +422,15 @@ impl ApidSequenceTracker {
     }
 }
 
+/// Default maximum number of distinct APIDs tracked simultaneously.
+pub const DEFAULT_MAX_TRACKED_APIDS: usize = 2048;
+
 /// Multi-APID CCSDS sequence tracker maintaining independent modulo-16384 counters.
 #[derive(Debug, Clone)]
 pub struct CcsdsSequenceTracker {
     ignore_idle_apid: bool,
     allowed_apids: Option<HashSet<u16>>,
+    max_tracked_apids: usize,
     trackers: HashMap<u16, ApidSequenceTracker>,
     validation_errors: u64,
 }
@@ -441,9 +445,28 @@ impl CcsdsSequenceTracker {
         Self {
             ignore_idle_apid,
             allowed_apids: None,
+            max_tracked_apids: DEFAULT_MAX_TRACKED_APIDS,
             trackers: HashMap::new(),
             validation_errors: 0,
         }
+    }
+
+    /// Builder method configuring the maximum number of distinct APIDs to track.
+    #[must_use]
+    pub fn with_max_tracked_apids(mut self, max_tracked_apids: usize) -> Self {
+        self.max_tracked_apids = max_tracked_apids;
+        self
+    }
+
+    /// Sets the maximum number of distinct APIDs to track.
+    pub fn set_max_tracked_apids(&mut self, max_tracked_apids: usize) {
+        self.max_tracked_apids = max_tracked_apids;
+    }
+
+    /// Returns the maximum number of distinct APIDs allowed in this tracker.
+    #[must_use]
+    pub fn max_tracked_apids(&self) -> usize {
+        self.max_tracked_apids
     }
 
     /// Records a CCSDS packet validation error.
@@ -501,6 +524,7 @@ impl CcsdsSequenceTracker {
     /// Evaluates sequence progression for the specified APID and sequence count.
     ///
     /// If `ignore_idle_apid` is true and `apid == 2047`, returns `None` and records no state.
+    /// If tracking a new APID would exceed `max_tracked_apids`, returns `None` without inserting state.
     pub fn record_sequence(
         &mut self,
         apid: u16,
@@ -513,6 +537,9 @@ impl CcsdsSequenceTracker {
             if !allowed.contains(&apid) {
                 return None;
             }
+        }
+        if !self.trackers.contains_key(&apid) && self.trackers.len() >= self.max_tracked_apids {
+            return None;
         }
 
         let tracker = self
@@ -964,5 +991,183 @@ mod tests {
         );
         assert_eq!(tracker.gap_count(2047), 4);
         assert_eq!(tracker.packets_evaluated(2047), 2);
+    }
+
+    #[test]
+    fn test_out_of_order_does_not_pollute_seen_set() {
+        let mut tracker = ApidSequenceTracker::new(42);
+
+        assert_eq!(
+            tracker.record_sequence(100),
+            SequenceTrackingEvent::Initial { sequence: 100 }
+        );
+
+        // Delayed / out-of-order packet 50 (dist_rollover = 16334 >= 8192)
+        assert_eq!(
+            tracker.record_sequence(50),
+            SequenceTrackingEvent::OutOfOrder {
+                sequence: 50,
+                previous_highest: 100,
+            }
+        );
+        assert_eq!(tracker.out_of_order_count(), 1);
+        assert_eq!(tracker.duplicate_count(), 0);
+        assert_eq!(tracker.last_sequence(), Some(100));
+
+        // Packet 50 arriving again must still be classified as OutOfOrder, not Duplicate
+        assert_eq!(
+            tracker.record_sequence(50),
+            SequenceTrackingEvent::OutOfOrder {
+                sequence: 50,
+                previous_highest: 100,
+            }
+        );
+        assert_eq!(tracker.out_of_order_count(), 2);
+        assert_eq!(tracker.duplicate_count(), 0);
+
+        // Normal progression continues cleanly
+        assert_eq!(
+            tracker.record_sequence(101),
+            SequenceTrackingEvent::InOrder { sequence: 101 }
+        );
+        assert_eq!(
+            tracker.record_sequence(101),
+            SequenceTrackingEvent::Duplicate { sequence: 101 }
+        );
+        assert_eq!(tracker.duplicate_count(), 1);
+    }
+
+    #[test]
+    fn test_sequence_boundary_gaps_8191_8192_8193() {
+        // Forward boundary from 0
+        let mut forward = ApidSequenceTracker::new(1);
+        assert_eq!(
+            forward.record_sequence(0),
+            SequenceTrackingEvent::Initial { sequence: 0 }
+        );
+        // 8191 < 8192 => Gap with 8190 missing
+        assert_eq!(
+            forward.record_sequence(8191),
+            SequenceTrackingEvent::Gap {
+                expected: 1,
+                actual: 8191,
+                missing_count: 8190,
+            }
+        );
+        assert_eq!(forward.last_sequence(), Some(8191));
+        assert_eq!(forward.highest_sequence(), Some(8191));
+        assert_eq!(forward.gap_count(), 8190);
+
+        // 8192 >= 8192 => OutOfOrder, must not advance last/highest or mark seen
+        let mut fwd_eq = ApidSequenceTracker::new(1);
+        fwd_eq.record_sequence(0);
+        assert_eq!(
+            fwd_eq.record_sequence(8192),
+            SequenceTrackingEvent::OutOfOrder {
+                sequence: 8192,
+                previous_highest: 0,
+            }
+        );
+        assert_eq!(fwd_eq.last_sequence(), Some(0));
+        assert_eq!(fwd_eq.gap_count(), 0);
+        assert_eq!(fwd_eq.out_of_order_count(), 1);
+        // Repeating 8192 stays OutOfOrder (not Duplicate)
+        assert_eq!(
+            fwd_eq.record_sequence(8192),
+            SequenceTrackingEvent::OutOfOrder {
+                sequence: 8192,
+                previous_highest: 0,
+            }
+        );
+
+        // 8193 >= 8192 => OutOfOrder
+        let mut fwd_gt = ApidSequenceTracker::new(1);
+        fwd_gt.record_sequence(0);
+        assert_eq!(
+            fwd_gt.record_sequence(8193),
+            SequenceTrackingEvent::OutOfOrder {
+                sequence: 8193,
+                previous_highest: 0,
+            }
+        );
+        assert_eq!(fwd_gt.last_sequence(), Some(0));
+        assert_eq!(fwd_gt.gap_count(), 0);
+        assert_eq!(fwd_gt.out_of_order_count(), 1);
+
+        // Wraparound boundary from 10000:
+        // dist_rollover(1807) = (1807 + 16384) - 10000 = 8191 < 8192 => Rollover with 8190 missing
+        let mut wrap_ok = ApidSequenceTracker::new(2);
+        wrap_ok.record_sequence(10000);
+        assert_eq!(
+            wrap_ok.record_sequence(1807),
+            SequenceTrackingEvent::Rollover {
+                sequence: 1807,
+                missing_count: 8190,
+            }
+        );
+        assert_eq!(wrap_ok.rollover_count(), 1);
+        assert_eq!(wrap_ok.last_sequence(), Some(1807));
+
+        // dist_rollover(1808) = 8192 => OutOfOrder
+        let mut wrap_eq = ApidSequenceTracker::new(2);
+        wrap_eq.record_sequence(10000);
+        assert_eq!(
+            wrap_eq.record_sequence(1808),
+            SequenceTrackingEvent::OutOfOrder {
+                sequence: 1808,
+                previous_highest: 10000,
+            }
+        );
+        assert_eq!(wrap_eq.rollover_count(), 0);
+        assert_eq!(wrap_eq.last_sequence(), Some(10000));
+
+        // dist_rollover(1809) = 8193 => OutOfOrder
+        let mut wrap_gt = ApidSequenceTracker::new(2);
+        wrap_gt.record_sequence(10000);
+        assert_eq!(
+            wrap_gt.record_sequence(1809),
+            SequenceTrackingEvent::OutOfOrder {
+                sequence: 1809,
+                previous_highest: 10000,
+            }
+        );
+        assert_eq!(wrap_gt.rollover_count(), 0);
+        assert_eq!(wrap_gt.last_sequence(), Some(10000));
+    }
+
+    #[test]
+    fn test_max_tracked_apids_cap() {
+        let mut tracker = CcsdsSequenceTracker::new(false).with_max_tracked_apids(2);
+        assert_eq!(tracker.max_tracked_apids(), 2);
+
+        assert_eq!(
+            tracker.record_sequence(10, 0),
+            Some(SequenceTrackingEvent::Initial { sequence: 0 })
+        );
+        assert_eq!(
+            tracker.record_sequence(20, 5),
+            Some(SequenceTrackingEvent::Initial { sequence: 5 })
+        );
+        // New APID beyond cap is rejected
+        assert_eq!(tracker.record_sequence(30, 1), None);
+        assert_eq!(tracker.tracked_apids(), vec![10, 20]);
+
+        // Already tracked APIDs continue to work normally
+        assert_eq!(
+            tracker.record_sequence(10, 1),
+            Some(SequenceTrackingEvent::InOrder { sequence: 1 })
+        );
+        assert_eq!(
+            tracker.record_sequence(20, 6),
+            Some(SequenceTrackingEvent::InOrder { sequence: 6 })
+        );
+
+        // Raising the cap allows new APIDs again
+        tracker.set_max_tracked_apids(3);
+        assert_eq!(
+            tracker.record_sequence(30, 1),
+            Some(SequenceTrackingEvent::Initial { sequence: 1 })
+        );
+        assert_eq!(tracker.tracked_apids(), vec![10, 20, 30]);
     }
 }
