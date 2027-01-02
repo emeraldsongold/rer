@@ -2,12 +2,12 @@
 set -e
 
 case "$1" in
-    remove|upgrade|deconfigure)
+    remove|deconfigure)
         if [ -d /run/systemd/system ]; then
-            systemctl stop rer >/dev/null 2>&1 || true
+            systemctl stop rer.service >/dev/null 2>&1 || true
         fi
         ;;
-    failed-upgrade)
+    upgrade|failed-upgrade)
         ;;
     *)
         echo "prerm called with unknown argument \`$1'" >&2

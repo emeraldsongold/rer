@@ -69,5 +69,5 @@ fi
 %dir %{_sysconfdir}/rer
 %config(noreplace) %{_sysconfdir}/rer/rer.yaml
 %{_unitdir}/rer.service
-%dir %attr(0750, root, root) /var/lib/rer
+%dir %attr(0750, rer, rer) /var/lib/rer
 %doc %{_docdir}/rer/*
