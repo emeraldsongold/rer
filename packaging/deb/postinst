@@ -4,26 +4,29 @@ set -e
 case "$1" in
     configure)
         if ! getent group rer >/dev/null 2>&1; then
-            groupadd --system rer >/dev/null 2>&1 || true
+            groupadd --system rer
         fi
         if ! getent passwd rer >/dev/null 2>&1; then
-            useradd --system -g rer -d /var/lib/rer -s /usr/sbin/nologin -c "RER Engineering Relay" rer >/dev/null 2>&1 || true
+            useradd --system -g rer -d /var/lib/rer -s /usr/sbin/nologin -c "RER Engineering Relay" rer
         fi
 
         # Ensure correct ownership and directory permissions
         mkdir -p /var/lib/rer
-        chown rer:rer /var/lib/rer 2>/dev/null || true
+        chown rer:rer /var/lib/rer
         chmod 0750 /var/lib/rer
 
         mkdir -p /etc/rer
         chmod 0755 /etc/rer
-        if [ -f /etc/rer/rer.yaml ]; then
+        if [ -z "$2" ] && [ -f /etc/rer/rer.yaml ]; then
             chmod 0644 /etc/rer/rer.yaml
         fi
 
         # Reload systemd daemon if systemd is active
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload >/dev/null 2>&1 || true
+            if [ -n "$2" ]; then
+                systemctl try-restart rer.service >/dev/null 2>&1 || true
+            fi
         fi
 
         # Safe defaults: unit is NOT enabled or started automatically

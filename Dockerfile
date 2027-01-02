@@ -28,20 +28,47 @@ ARG VERSION=0.1.1
 
 WORKDIR /build
 
-# Install build dependencies
+# Install build dependencies (including arm64 cross-toolchain when targeting linux/arm64)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     libc6-dev \
     pkg-config \
     ca-certificates \
+    && if [ "$TARGETARCH" = "arm64" ] && [ "$(uname -m)" != "aarch64" ]; then \
+        apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross; \
+    fi \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy workspace manifests
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 
-# Build release binary
-RUN cargo build --release --locked --package rer
+# Build release binary for the requested target architecture
+RUN mkdir -p /build/out /build/rootfs/etc/rer /build/rootfs/var/lib/rer \
+    && case "${TARGETARCH:-amd64}" in \
+        amd64) \
+            cargo build --release --locked --package rer \
+            && cp /build/target/release/rer /build/out/rer \
+            ;; \
+        arm64) \
+            if [ "$(uname -m)" != "aarch64" ]; then \
+                rustup target add aarch64-unknown-linux-gnu \
+                && CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+                   CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+                   cargo build --release --locked --package rer --target aarch64-unknown-linux-gnu \
+                && cp /build/target/aarch64-unknown-linux-gnu/release/rer /build/out/rer; \
+            else \
+                cargo build --release --locked --package rer \
+                && cp /build/target/release/rer /build/out/rer; \
+            fi \
+            ;; \
+        *) \
+            echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2 \
+            && exit 1 \
+            ;; \
+    esac
 
 # ============================================================================
 # Stage 2: Minimal runtime image (no shell, no package manager, non-root)
@@ -59,7 +86,11 @@ LABEL org.opencontainers.image.title="rer" \
       org.opencontainers.image.vendor="Ronald Edward Reeves Jr"
 
 # Copy binary to standard path
-COPY --from=builder --chown=65532:65532 /build/target/release/rer /usr/local/bin/rer
+COPY --from=builder --chown=65532:65532 /build/out/rer /usr/local/bin/rer
+
+# Copy pre-created config and state directories owned by nonroot (65532:65532)
+COPY --from=builder --chown=65532:65532 /build/rootfs/etc/rer /etc/rer
+COPY --from=builder --chown=65532:65532 /build/rootfs/var/lib/rer /var/lib/rer
 
 # Non-root user (nonroot: 65532)
 USER 65532:65532
